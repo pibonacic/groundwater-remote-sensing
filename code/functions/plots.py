@@ -11,7 +11,8 @@ from scipy.cluster.hierarchy import dendrogram
 
 from functions.features import season_of
 from functions.evaluation import METRIC_LABELS, METRIC_REFERENCE, METRICS
-from functions.validation import GENERATORS, SCENARIOS, corr_grid, r_critical, slope_sign
+from functions.validation import (GENERATORS, SCENARIOS, corr_grid, month_position, predict_harmonic, r_critical, slope_sign,
+                                  well_harmonic)
 
 SEASON_COLORS = {"DJF": "tab:blue", "MAM": "tab:orange", "JJA": "tab:gray", "SON": "tab:green"}
 DEPTH_LABEL = "depth to water table (cm)"
@@ -174,19 +175,6 @@ def corr_heatmap(panels, title, label="Spearman rho", dot_label="interval exclud
     fig.colorbar(mesh, ax=axes, label=f"{label} (dot: {dot_label})", shrink=0.8)
     fig.suptitle(title)
     return fig
-
-
-def lag_heatmap(table, stats, alpha, title):
-    """corr_heatmap of a cross_correlation table: one panel per modeled statistic, wells as rows and lags as columns
-    (dot: p < alpha)."""
-    wells_list = sorted(table.dropna(subset=["rho"])["well"].unique())
-    panels = {}
-    for stat in stats:
-        sub = table[table["prediction"] == stat]
-        rho_l = sub.pivot(index="well", columns="lag_months", values="rho").reindex(wells_list)
-        p_l = sub.pivot(index="well", columns="lag_months", values="p").reindex(wells_list)
-        panels[f"modeled {stat}"] = (rho_l, p_l < alpha)
-    return corr_heatmap(panels, title, dot_label=f"p < {alpha}")
 
 
 def date_scatter_plot(X, y, window, title, ncols=5):
@@ -797,18 +785,9 @@ def member_examples_plot(members, sim, title):
     return fig
 
 
-PRED_COLOR = "0.25"   # modeled median (dark gray); the min-max range is a translucent gray band
+PRED_COLOR = "0.25"   # modeled predictions (dark gray)
 ALTITUDE_LABEL = "water table altitude (m a.s.l.)"
 MONTH_NAMES = pd.date_range("2000-01-01", periods=12, freq="MS").strftime("%b")
-
-
-def _pred_lines(ax, pred, median_label, range_label, band=True):
-    """Modeled median as a dark gray dashed line and, with band, the min-max range as a gray band
-    (pred: min, median, max)."""
-    if band:
-        ax.fill_between(pred.index, pred["min"].to_numpy(), pred["max"].to_numpy(), color="0.5", alpha=0.3, lw=0,
-                        label=range_label)
-    ax.plot(pred.index, pred["median"].to_numpy(), ls="--", lw=1.6, c=PRED_COLOR, label=median_label)
 
 
 PANEL_LABELS = ("depth (z-score)", "depth (cm)", ALTITUDE_LABEL)
@@ -835,98 +814,249 @@ def _month_ticks(axes):
         ax.set_xlim(0.5, 12.5)
 
 
-def well_validation_plot(pred_z, wells_z, pred_raw, wells_raw, pred_alt, wells_alt, title,
-                         pred_label="modeled monthly {}", well_label="{} (monthly mean)", labels=PANEL_LABELS,
-                         zero_lines=False, band=True):
-    """Monthly modeled water table (median: dark gray dashed; min-max: gray band, not in the z-score panel) against
-    the monthly mean of independent wells (solid with markers): z-scores of depth, depth (cm) and altitude (m a.s.l.).
+# Palette of the focus-well figures
+FOCUS_INK, FOCUS_MUTED, FOCUS_GRID = "#1f1f1e", "#6b6a63", "#e4e3dd"
+FOCUS_BLUE, FOCUS_ORANGE, FOCUS_GREEN, FOCUS_PINK = "#2a78d6", "#eb6834", "#1baf7a", "#e87ba4"
+FOCUS_PRED, FOCUS_HARMONIC = FOCUS_INK, FOCUS_PINK   # predictions in black, the harmonic cycle of the well in pink
 
-    pred_* have the columns min, median, max; wells_* one column per well, on the same index with every month of the
-    period (months without a visit are NaN, so the line of a well is cut where it skips a month). pred_label and
-    well_label are formatted with the statistic and the well; labels and zero_lines as in _three_panels; band=False
-    leaves out the min-max band in every panel (then pred_* need only the median)."""
-    fig, axes = _three_panels((12, 10), labels, zero_lines)
-    for ax, pred, wells, with_band in ((axes[0], pred_z, wells_z, False), (axes[1], pred_raw, wells_raw, band),
-                                       (axes[2], pred_alt, wells_alt, band)):
-        _pred_lines(ax, pred, pred_label.format("median"), pred_label.format("min-max"), with_band)
-        for i, well in enumerate(wells):   # NaN months break the line (wells has every month of the period)
-            ax.plot(wells.index, wells[well].to_numpy(), ls="-", marker="o", ms=4, lw=1.2, c=f"C{i}",
-                    label=well_label.format(well))
-    handles, labels = axes[1].get_legend_handles_labels()
-    fig.legend(handles, labels, ncols=6, fontsize=8, frameon=False, loc="outside lower center")
-    fig.suptitle(title)
+
+def _focus_style(ax):
+    ax.yaxis.grid(True, color=FOCUS_GRID, lw=0.6)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(FOCUS_MUTED)
+    ax.tick_params(colors=FOCUS_MUTED, labelcolor=FOCUS_INK)
+
+
+def _legend_above(ax, handles, ncol):
+    ax.legend(handles=handles, frameon=False, loc="lower left", bbox_to_anchor=(0, 1.0), labelcolor=FOCUS_INK,
+              fontsize=8.5, ncol=ncol, borderaxespad=0.2)
+
+
+def _shifted_right_axis(ax, shift, label):
+    """Right axis in the units of the predictions: the left one minus shift (same scale in cm)."""
+    sec = ax.secondary_yaxis("right", functions=(lambda y: y - shift, lambda y: y + shift))
+    sec.set_ylabel(label, color=FOCUS_PRED)
+    sec.tick_params(colors=FOCUS_MUTED, labelcolor=FOCUS_PRED)
+    sec.spines["right"].set_color(FOCUS_PRED)
+
+
+def focus_measurements_figure(well, s, out, clean, coef, monthly, pred, res, s0, s1, sigma_h, sigma_m, z_h, z_m, t0,
+                              k_well, k_pred, k_sigma_pred, rz_max, ylim, z_limit):
+    """Three panels of the focus well. A: every visit by calendar month (x: continuous position within the year, depth
+    deeper down) with the harmonic cycle of the well (pink), its monthly medians (green, one segment per month) and the
+    harmonic cycle of the predictions (dashed, shifted to the mean of the well cycle; right axis in the units of the
+    predictions); visits outside ylim are triangles on the edge with their value and date, outliers are orange crosses,
+    visits of the shared period are solid and the earlier ones have a white fill. B: raw visits and the daily
+    predictions (shifted to the mean of the well) in the shared period s0..s1. C: standardized anomalies in the shared
+    period: z of the predictions (line), z of the well against the harmonic cycle (pink) and against the monthly median
+    (green), outliers (against the harmonic cycle) in orange; triangles on the edge beyond +-z_limit.
+    s: all visits (cm); out: outlier flags; clean: visits without outliers; coef: fit_well_harmonic; monthly:
+    well_monthly_median; pred: daily predictions; res: analyze_anomalies of pred; z_h, z_m: anomalies of clean."""
+    fig = Figure(figsize=(14, 16), dpi=150)
+    gs = fig.add_gridspec(3, 1, height_ratios=[1, 0.85, 1])
+    ax, axm = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+    ax2 = fig.add_subplot(gs[2], sharex=axm)
+    ylo, yhi = ylim
+    shared = pd.Series((s.index >= s0) & (s.index <= s1), index=s.index)
+    xs = pd.Series(np.asarray(month_position(s.index)), index=s.index)
+
+    # A: visits by calendar month, cycles of the well and cycle of the predictions centered on the well cycle
+    year = pd.date_range("2001-01-01", "2001-12-31", freq="D")
+    curve = well_harmonic(year, coef, t0, k_well).to_numpy()
+    year_pred = pd.date_range("2013-01-01", "2013-12-31", freq="D")        # non-leap year
+    pred_cycle = predict_harmonic(res["model"], (year_pred - pred.index[0]).days.to_numpy(float))[0]
+    shift = curve.mean() - pred_cycle.mean()
+    ax.plot(month_position(year_pred), pred_cycle + shift, color=FOCUS_PRED, lw=2, ls=(0, (6, 2)), zorder=2.2)
+    ax.plot(month_position(year), curve, color=FOCUS_HARMONIC, lw=2.2, zorder=2)
+    for m, v in monthly.items():
+        ax.hlines(v, m - 0.42, m + 0.42, color=FOCUS_GREEN, lw=2.5, zorder=2.5)
+
+    def points(mask, marker, size, color, zorder, yvals, clip=True):
+        for in_shared in (False, True):   # earlier: white fill; shared period: solid
+            m = mask & (shared == in_shared)
+            ax.scatter(xs[m], yvals[m], s=size, marker=marker, zorder=zorder, facecolor=color if in_shared else "white",
+                       edgecolor="white" if in_shared else color, linewidth=0.8 if in_shared else 1.3, clip_on=clip)
+
+    inside = (s >= ylo) & (s <= yhi)
+    points(~out & inside, "o", 34, FOCUS_BLUE, 3, s)
+    points(out & inside, "X", 70, FOCUS_ORANGE, 4, s)
+    s_edge = s.clip(ylo, yhi)
+    for cond, color in ((~out, FOCUS_BLUE), (out, FOCUS_ORANGE)):
+        points(cond & (s < ylo), "^", 70, color, 5, s_edge, clip=False)
+        points(cond & (s > yhi), "v", 70, color, 5, s_edge, clip=False)
+        for d in s[cond & ~inside].index:
+            v, xv = s[d], xs[d]
+            ax.annotate(f"{v:.0f} cm · {d:%Y-%m-%d}", (xv, ylo if v < ylo else yhi),
+                        xytext=(9, -9) if v < ylo else ((-9, 10) if xv < 10 else (9, 10)), textcoords="offset points",
+                        va="center", ha="right" if (v > yhi and xv < 10) else "left", fontsize=8, color=FOCUS_MUTED)
+    _legend_above(ax, [
+        Line2D([], [], color=FOCUS_HARMONIC, lw=2.2, label=f"OLS harmonic cycle K={k_well}"),
+        Line2D([], [], color=FOCUS_GREEN, lw=2.5, label="Monthly median (without outliers)"),
+        Line2D([], [], color=FOCUS_PRED, lw=2, ls=(0, (6, 2)),
+               label=f"Predictions cycle k={k_pred}, centered ({shift:+.1f} cm)"),
+        Line2D([], [], ls="", marker="o", ms=6, mfc=FOCUS_BLUE, mec="white", label=f"Visit (n = {(~out).sum()})"),
+        Line2D([], [], ls="", marker="X", ms=8, mfc=FOCUS_ORANGE, mec="white", label=f"Outlier (n = {out.sum()})"),
+        Line2D([], [], ls="", marker="o", ms=6, mfc=FOCUS_MUTED, mec="white",
+               label=f"Solid: shared period ({s0:%Y-%m}–{s1:%Y-%m})"),
+        Line2D([], [], ls="", marker="o", ms=6, mfc="white", mec=FOCUS_MUTED, mew=1.3,
+               label="White fill: before the shared period")], ncol=3)
+    ax.set_ylim(yhi, ylo)
+    ax.set_xlim(0.5, 12.5)
+    ax.set_xticks(range(1, 13), MONTH_NAMES)
+    for m in np.arange(1.5, 12, 1):
+        ax.axvline(m, color=FOCUS_GRID, lw=0.6, zorder=0)
+    ax.set_ylabel("Water table depth (cm)", color=FOCUS_INK)
+    ax.set_title(f"A · {well}: visits by calendar month ({s.index.min():%Y}–{s.index.max():%Y})", loc="left",
+                 color=FOCUS_INK, fontsize=12, pad=48)
+    _shifted_right_axis(ax, shift, f"Predictions depth (cm) [= left axis − {shift:.1f}]")
+
+    # B: raw series in the shared period
+    ps, raw, o_sh = pred.loc[s0:s1], s.loc[s0:s1], out.loc[s0:s1]
+    shift2 = clean.loc[s0:s1].mean() - ps.mean()                           # predictions centered on the well mean
+    axm.plot(ps.index, ps + shift2, color=FOCUS_PRED, lw=1.0, zorder=2)
+    axm.scatter(raw.index[~o_sh], raw[~o_sh], s=36, color=FOCUS_BLUE, edgecolor="white", linewidth=0.8, zorder=4)
+    axm.scatter(raw.index[o_sh], raw[o_sh], s=80, marker="X", color=FOCUS_ORANGE, edgecolor="white", linewidth=0.8,
+                zorder=5)
+    for d in raw[o_sh].index:
+        axm.annotate(f"{raw[d]:.0f} cm", (d, raw[d]), xytext=(8, 0), textcoords="offset points", va="center",
+                     fontsize=8, color=FOCUS_MUTED)
+    lo = min(raw.min(), (ps + shift2).min()) - 3
+    hi = max(raw.max(), (ps + shift2).max()) + 3
+    axm.set_ylim(hi, lo)
+    axm.set_ylabel(f"{well} depth (cm)", color=FOCUS_INK)
+    _shifted_right_axis(axm, shift2, f"Predictions depth (cm) [= left axis − {shift2:.1f}]")
+    axm.set_title("B · Raw series in the shared period", loc="left", color=FOCUS_INK, fontsize=11, pad=24)
+    _legend_above(axm, [
+        Line2D([], [], color=FOCUS_PRED, lw=1.5, label=f"Daily predictions, shifted {shift2:+.1f} cm (right axis)"),
+        Line2D([], [], ls="", marker="o", ms=6, mfc=FOCUS_BLUE, mec="white", label=f"{well} visit (n = {(~o_sh).sum()})"),
+        Line2D([], [], ls="", marker="X", ms=8, mfc=FOCUS_ORANGE, mec="white", label=f"{well} outlier (n = {o_sh.sum()})")],
+        ncol=3)
+    for label in axm.get_xticklabels():
+        label.set_visible(False)
+
+    # C: standardized anomalies in the shared period
+    ro = raw[o_sh]
+    zo_h = (ro - well_harmonic(ro.index, coef, t0, k_well)) / sigma_h     # outliers: same reference and sigma
+    zp = res["z"].loc[s0:s1]
+    ax2.plot(zp.index, zp, color=FOCUS_PRED, lw=1.0, zorder=2)
+    ax2.axhline(0, color=FOCUS_MUTED, lw=1, zorder=1)
+    for level in (-2, 2):
+        ax2.axhline(level, color=FOCUS_MUTED, lw=0.7, ls=(0, (4, 3)), zorder=1)
+    zh, zm = z_h.loc[s0:s1], z_m.loc[s0:s1]
+    ax2.scatter(zh.index, zh.where(zh.abs() <= z_limit), s=32, color=FOCUS_HARMONIC, edgecolor="white", linewidth=0.6,
+                zorder=4)
+    ax2.scatter(zm.index, zm.where(zm.abs() <= z_limit), s=40, marker="D", color=FOCUS_GREEN, edgecolor="white",
+                linewidth=0.8, zorder=3)
+    for ser, color in ((zh, FOCUS_HARMONIC), (zm, FOCUS_GREEN)):          # well points beyond the axis
+        for d, v in ser[ser.abs() > z_limit].items():
+            ax2.scatter([d], [np.sign(v) * z_limit], marker="v" if v > 0 else "^", s=60, color=color, clip_on=False,
+                        zorder=5)
+    for d, v in zo_h.items():                                              # outliers: cross, or triangle on the edge
+        if abs(v) <= z_limit:
+            ax2.scatter([d], [v], marker="X", s=70, color=FOCUS_ORANGE, edgecolor="white", linewidth=0.8, zorder=5)
+        else:
+            edge = np.sign(v) * z_limit
+            ax2.scatter([d], [edge], marker="v" if v > 0 else "^", s=70, color=FOCUS_ORANGE, edgecolor="white",
+                        linewidth=0.8, zorder=5, clip_on=False)
+            ax2.annotate(f"outlier {ro[d]:.0f} cm · z = {v:+.1f}", (d, edge), xytext=(9, 10 if v > 0 else -10),
+                         textcoords="offset points", va="center", fontsize=8, color=FOCUS_MUTED)
+    ax2.set_ylim(z_limit, -z_limit)                                        # inverted: + is deeper, down
+    ax2.set_xlim(s0 - pd.Timedelta(days=20), s1 + pd.Timedelta(days=20))
+    ax2.set_ylabel("Standardized anomaly z\n(+ deeper, down)", color=FOCUS_INK)
+    ax2.set_title("C · Standardized anomalies (z) in the shared period", loc="left", color=FOCUS_INK, fontsize=11,
+                  pad=40)
+    _legend_above(ax2, [
+        Line2D([], [], color=FOCUS_PRED, lw=1.5,
+               label=f"Predictions: analyze_anomalies (k = {k_pred}, seasonal sigma k_sigma = {k_sigma_pred})"),
+        Line2D([], [], ls="", marker="o", ms=6, mfc=FOCUS_HARMONIC, mec="white",
+               label=f"Well: vs OLS harmonic cycle (sigma = {sigma_h:.1f} cm)"),
+        Line2D([], [], ls="", marker="D", ms=6, mfc=FOCUS_GREEN, mec="white",
+               label=f"Well: vs monthly median (sigma = {sigma_m:.1f} cm)"),
+        Line2D([], [], ls="", marker="X", ms=8, mfc=FOCUS_ORANGE, mec="white",
+               label="Well outlier (vs harmonic cycle)")], ncol=2)
+
+    for a in (ax, axm, ax2):
+        _focus_style(a)
+    for a in (axm, ax2):
+        a.xaxis.grid(True, color=FOCUS_GRID, lw=0.6)
+    ax2.xaxis.set_major_locator(mdates.MonthLocator(bymonth=[1, 4, 7, 10]))
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    ax2.xaxis.set_minor_locator(mdates.MonthLocator())
+    ax2.tick_params(axis="x", which="minor", length=2, colors=FOCUS_MUTED)
+    for label in ax2.get_xticklabels():
+        label.set_rotation(45)
+        label.set_ha("right")
+    fig.text(0.01, 0.006,
+             f"Outlier: |robust z| > {rz_max:g} (median/MAD). Well cycle and medians fitted without outliers "
+             f"(whole record {s.index.min():%Y}–{s.index.max():%Y}).\n"
+             f"A: triangle = value outside the axis (▲ shallower than {ylo} cm, ▼ deeper than {yhi} cm). "
+             "Right axes: same scale in cm, shifted to center the predictions.\n"
+             f"C: axis limited to ±{z_limit}; triangle = value outside the axis. Constant well sigma "
+             "(√(π/2)·winsorized mean|a|); seasonal sigma of the predictions.", fontsize=7.5, color=FOCUS_MUTED)
+    fig.tight_layout(rect=(0, 0.035, 1, 1))
     return fig
 
 
-def seasonal_cycle_plot(pred_z, wells_z, pred_raw, wells_raw, pred_alt, wells_alt, title):
-    """Seasonal cycle (calendar months 1-12) of the modeled median (dashed) and min-max (band, not in the z-score
-    panel) and of the wells (solid with markers). Same inputs as well_validation_plot with the month number as index;
-    a NaN month cuts the line."""
-    fig = well_validation_plot(pred_z, wells_z, pred_raw, wells_raw, pred_alt, wells_alt, title,
-                               pred_label="modeled {} (climatology)", well_label="{} (climatology)")
-    _month_ticks(fig.axes[:3])
+def focus_spearman_figure(well, R, P, N, s0, s1, k_well):
+    """Heatmap of the Spearman rho of the focus well (rows: observations, anomalies against the harmonic cycle and
+    against the monthly median; columns: windows of the predictions) with p and n in each cell (* p < 0.05, ** p < 0.01).
+    R, P, N: tables of rho, p and n with the same rows and columns; s0..s1: shared period."""
+    cmap = matplotlib.colors.LinearSegmentedColormap.from_list("div", ["#1c5cab", "#f0efec", "#b8322f"])
+    fig = Figure(figsize=(8.5, 4.8), dpi=150)
+    ax = fig.add_subplot()
+    im = ax.imshow(R.to_numpy(float), cmap=cmap, vmin=-1, vmax=1, aspect="auto")
+    for i in range(R.shape[0]):
+        for j in range(R.shape[1]):
+            r, p = R.iat[i, j], P.iat[i, j]
+            star = "**" if p < 0.01 else ("*" if p < 0.05 else "")
+            ax.text(j, i, f"ρ = {r:+.2f}{star}\np = {p:.3f} · n = {int(N.iat[i, j])}", ha="center", va="center",
+                    fontsize=9.5, color="white" if abs(r) > 0.6 else FOCUS_INK)
+    ax.set_xticks(range(R.shape[1]), R.columns)
+    ax.set_yticks(range(R.shape[0]), R.index)
+    ax.tick_params(length=0, labelcolor=FOCUS_INK)
+    for side in ax.spines.values():
+        side.set_visible(False)
+    ax.set_xticks(np.arange(-0.5, R.shape[1]), minor=True)
+    ax.set_yticks(np.arange(-0.5, R.shape[0]), minor=True)
+    ax.grid(which="minor", color="white", lw=3)
+    ax.tick_params(which="minor", length=0)
+    cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02)
+    cb.set_label("Spearman ρ", color=FOCUS_INK)
+    cb.outline.set_visible(False)
+    ax.set_title(f"{well} vs predictions (median centered on the visit date), {s0:%Y-%m-%d} to {s1:%Y-%m-%d}",
+                 loc="left", fontsize=10, color=FOCUS_INK)
+    fig.text(0.01, 0.01,
+             "Well without outliers; window of the predictions centered on each visit.\n"
+             f"Anomalies: well z (vs OLS harmonic cycle K={k_well} or vs monthly median, constant sigma) "
+             "vs median of the daily z of analyze_anomalies.\n"
+             "* p < 0.05 · ** p < 0.01 (two-sided, not corrected for autocorrelation or multiple tests).",
+             fontsize=7, color=FOCUS_MUTED)
+    fig.tight_layout(rect=(0, 0.12, 1, 1))
     return fig
 
 
-def wells_cycle_plot(wells_z, wells_raw, wells_alt, title):
-    """Seasonal cycle (calendar months 1-12) of every well, solid with markers (a NaN month cuts the line): z-scores
-    of depth, depth (cm) and altitude (m a.s.l.). wells_* have one column per well, month number as index."""
-    colors = list(matplotlib.colormaps["tab20"].colors) + list(matplotlib.colormaps["tab20b"].colors)
-    fig, axes = _three_panels((12, 11))
-    for ax, wells in zip(axes, (wells_z, wells_raw, wells_alt)):
-        for i, well in enumerate(wells_raw):
-            if well in wells:
-                ax.plot(wells.index, wells[well].to_numpy(), ls="-", marker="o", ms=4, lw=1.2,
-                        c=colors[i % len(colors)], label=well)
-    _month_ticks(axes)
-    handles, labels = axes[1].get_legend_handles_labels()
-    fig.legend(handles, labels, ncols=8, fontsize=8, frameon=False, loc="outside lower center")
-    fig.suptitle(title)
-    return fig
-
-
-def wells_series_plot(wells_z, wells_raw, wells_alt, pred_z, pred_raw, pred_alt, title, z_limit=None,
-                      raw_limit=None, alt_limit=None):
-    """Every well (monthly mean, solid with markers, cut where a month is missing), the modeled monthly median
-    (dark gray dashed) and min-max (gray band, not in the z-score panel): z-scores of depth, depth (cm) and altitude
-    (m a.s.l.). wells_* have one column per well and every month of the period; pred_* have the columns min, median,
-    max on the same index. z_limit: the z-score panel shows -z_limit to z_limit; raw_limit: the largest depth shown;
-    alt_limit: the lowest altitude shown. Wells beyond a limit are drawn as triangles on that edge and counted above
-    the panel."""
-    colors = list(matplotlib.colormaps["tab20"].colors) + list(matplotlib.colormaps["tab20b"].colors)
-    well_color = {well: colors[i % len(colors)] for i, well in enumerate(wells_raw.columns)}
-    fig, axes = _three_panels((13, 12))
-    for ax, wells, pred, band in ((axes[0], wells_z, pred_z, False), (axes[1], wells_raw, pred_raw, True),
-                                  (axes[2], wells_alt, pred_alt, True)):
+def seasonal_cycle_figure(x, curves, monthly, title, pred_label):
+    """Seasonal cycle by calendar month (x axis: January to December) of the predictions (dashed dark gray line) and of
+    the wells: harmonic cycle (line) and monthly median (markers, one per calendar month, same color). Panels: z-score
+    of depth, depth (cm, deeper down) and water table altitude (m a.s.l.). curves and monthly are triples of tables
+    (z, depth, altitude); curves: index x (continuous month position), one column per series with the predictions in
+    the column pred_label; monthly: index calendar month 1-12, one column per well."""
+    fig, axes = _three_panels((12, 10))
+    wells = [c for c in monthly[1].columns]
+    colors = {well: f"C{i}" for i, well in enumerate(wells)}
+    for ax, cur, mon in zip(axes, curves, monthly):
+        ax.plot(cur.index, cur[pred_label].to_numpy(), ls="--", lw=1.6, c=PRED_COLOR, label=pred_label)
         for well in wells:
-            ax.plot(wells.index, wells[well].to_numpy(), ls="-", marker="o", ms=3, lw=1, c=well_color[well], label=well)
-        _pred_lines(ax, pred, "modeled monthly median", "modeled monthly min-max", band)
-
-    def mark_beyond(ax, wells, low, high, unit, deeper_is_high):
-        """Triangles on the edge for the months of wells outside low..high (pointing deeper or shallower), counted
-        above the panel."""
-        stacked = wells.stack().dropna()
-        outside = stacked[(stacked < low) | (stacked > high)]
-        for (month, well), value in outside.items():
-            edge = high if value > high else low
-            deeper = (value > high) == deeper_is_high
-            ax.plot(month, edge, marker="v" if deeper else "^", ms=7, ls="", c=well_color[well])
-        ax.set_title(f"{len(outside)} monthly well values outside {low:g} to {high:g} {unit}, drawn as triangles on "
-                     f"the edge", fontsize=8, loc="right")
-
-    if z_limit is not None:
-        axes[0].set_ylim(z_limit, -z_limit)
-        mark_beyond(axes[0], wells_z, -z_limit, z_limit, "sd", True)
-    if raw_limit is not None:
-        low = min(wells_raw.min().min(), pred_raw.min().min(), 0)
-        axes[1].set_ylim(raw_limit, low - 0.03 * (raw_limit - low))
-        mark_beyond(axes[1], wells_raw, low, raw_limit, "cm", True)
-    if alt_limit is not None:
-        high = max(wells_alt.max().max(), pred_alt.max().max())
-        axes[2].set_ylim(alt_limit, high + 0.03 * (high - alt_limit))
-        mark_beyond(axes[2], wells_alt, alt_limit, high, "m a.s.l.", False)
+            ax.plot(cur.index, cur[well].to_numpy(), lw=1.6, c=colors[well], label=f"{well} OLS harmonic cycle")
+            ax.plot(mon.index, mon[well].to_numpy(), ls="", marker="o", ms=6, mec="k", mew=0.5, c=colors[well],
+                    label=f"{well} monthly median")
+    _month_ticks(axes)
+    axes[2].ticklabel_format(axis="y", useOffset=False)   # full altitudes, not an offset above 3.827e3
     handles, labels = axes[1].get_legend_handles_labels()
-    fig.legend(handles, labels, ncols=8, fontsize=8, frameon=False, loc="outside lower center")
+    fig.legend(handles, labels, ncols=3, fontsize=8, frameon=False, loc="outside lower center")
     fig.suptitle(title)
     return fig
 

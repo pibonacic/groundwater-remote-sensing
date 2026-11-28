@@ -1,112 +1,159 @@
-"""Validation of the modeled water table against independent data: Collahuasi wells (monthly series, seasonal cycles,
-cross-correlations, anomalies) and CHIRPS rain (accumulations, Standardized Precipitation Index, monthly level z-score,
-lagged correlations with Gao et al. p-values, surrogate-series tests and slopes)."""
+"""Validation of the modeled water table against independent data. A harmonic seasonal cycle with a standardized anomaly
+(shared by both parts) is used first; then the Collahuasi wells (daily cleaning with robust outliers, harmonic and
+monthly-median seasonal cycles, robust anomalies, Spearman against the centered rolling median of the predictions) and
+the CHIRPS rain (accumulations, Standardized Precipitation Index, monthly level z-score, lagged correlations with Gao
+et al. p-values, surrogate-series tests and slopes)."""
 import numpy as np
 import pandas as pd
 from scipy.stats import gamma as gamma_dist, kstest, norm, spearmanr
 from scipy.stats import t as t_dist
 
 
-def zscore(s):
-    return (s - s.mean()) / s.std()
+# ---------------------------------------------------------------- harmonic seasonal cycle and standardized anomaly
+ABS_TO_SD = np.sqrt(np.pi / 2)   # standard deviation of a normal variable from the mean of its absolute value
 
 
-# altitude (m a.s.l.), rounded to 1e-6 m so float noise does not break ties that depth has (ranks must match)
-def wells_altitude(depth_cm, well_altitude):
-    """Altitude of the water table of each well (columns of depth_cm, cm); wells without surface altitude are NaN."""
-    return (pd.Series(well_altitude).reindex(depth_cm.columns) - depth_cm / 100).round(6)
+def design_matrix(t, k, period_days=365.25):
+    """Columns 1, cos(2 pi j t / P), sin(2 pi j t / P) for j = 1..k (t in days)."""
+    columns = [np.ones_like(t)]
+    for j in range(1, k + 1):
+        w = 2 * np.pi * j * t / period_days
+        columns += [np.cos(w), np.sin(w)]
+    return np.column_stack(columns)
 
 
+def fit_harmonic(t, y, k, k_sigma, period_days=365.25, sigma_floor=0.1):
+    """Seasonal mean curve of y (least squares on k harmonics, no trend) and seasonal scale of its residual: sigma is
+    sqrt(pi / 2) times the harmonic fit (k_sigma harmonics) of the absolute residual, never below sigma_floor times
+    the global standard deviation of the residual."""
+    coef = np.linalg.lstsq(design_matrix(t, k, period_days), y, rcond=None)[0]
+    resid = y - design_matrix(t, k, period_days) @ coef
+    sigma_global = float(np.std(resid, ddof=1))
+    coef_sigma = np.linalg.lstsq(design_matrix(t, k_sigma, period_days), np.abs(resid), rcond=None)[0]
+    return {"k": k, "k_sigma": k_sigma, "period_days": period_days, "coef": coef, "coef_sigma": coef_sigma,
+            "sigma_global": sigma_global, "floor": sigma_floor * sigma_global}
+
+
+def predict_harmonic(model, t):
+    """(seasonal curve, seasonal sigma, number of days with sigma at the floor) of a fit_harmonic model at days t."""
+    curve = design_matrix(t, model["k"], model["period_days"]) @ model["coef"]
+    raw = ABS_TO_SD * (design_matrix(t, model["k_sigma"], model["period_days"]) @ model["coef_sigma"])
+    return curve, np.maximum(raw, model["floor"]), int((raw < model["floor"]).sum())
+
+
+def aggregate(s, min_coverage):
+    """Monthly mean (month-end index) of a daily series; months whose coverage (days with a value over the days of the
+    calendar month, also at the ends) is below min_coverage are dropped. Returns (kept, dropped) tables."""
+    res = s.resample("ME")
+    out = pd.DataFrame({"mean": res.mean(), "n_days": res.count()})
+    out["coverage"] = out["n_days"] / out.index.days_in_month
+    keep = (out["coverage"] >= min_coverage - 1e-12) & out["mean"].notna()
+    return out[keep].copy(), out[~keep].copy()
+
+
+def analyze_anomalies(daily, k=3, k_sigma=3, period_days=365.25, sigma_floor=0.1, min_coverage=0.8):
+    """Standardized anomaly of a daily level series (m): z = (level - seasonal curve) / seasonal sigma (fit_harmonic),
+    and its monthly mean on the months with enough coverage. Returns a dict: table (daily level, curve, anomaly,
+    sigma, z), z (daily), zm (monthly z), zm_table, model, sigma_global, n_floor, sd_z (by calendar month), n, n_eff
+    (effective size from the lag-1 autocorrelation of the anomaly), first, last."""
+    idx = daily.index
+    t = (idx - idx[0]).days.to_numpy().astype(float)
+    y = daily.to_numpy()
+    model = fit_harmonic(t, y, k, k_sigma, period_days, sigma_floor)
+    curve, sigma, n_floor = predict_harmonic(model, t)
+    resid = y - curve
+    z = pd.Series(resid / sigma, index=idx)
+    table = pd.DataFrame({"level_m": y, "seasonal_curve_m": curve, "anomaly_m": resid, "seasonal_sigma_m": sigma,
+                          "z": z.to_numpy()}, index=idx)
+    full = pd.Series(resid, index=idx).reindex(pd.date_range(idx.min(), idx.max(), freq="D"))
+    r1 = float(full.autocorr(lag=1))
+    zm_table, _ = aggregate(z, min_coverage)
+    return {"table": table, "z": z, "zm": zm_table["mean"].rename("z_monthly"), "zm_table": zm_table, "model": model,
+            "sigma_global": model["sigma_global"], "n_floor": n_floor, "sd_z": z.groupby(idx.month).std(),
+            "n": len(y), "n_eff": len(y) * (1 - r1) / (1 + r1), "first": idx.min(), "last": idx.max()}
+
+
+# ---------------------------------------------------------------- wells: altitude, cleaning, cycles and Spearman
 def site_altitude(depth_cm, surface):
-    """Altitude of the water table of a site with surface altitude surface (m a.s.l.)."""
+    """Altitude of the water table (m a.s.l.) of a site or well with surface altitude surface (m a.s.l.). Rounded to
+    1e-6 m so float noise does not break ties that depth has (ranks must match)."""
     return (surface - depth_cm / 100).round(6)
 
 
 def load_wells(path, unit_to_cm):
-    """Long table of the wells (BHID, DATE, WATER_LEVEL) with depth_cm (positive below the surface) and the month
-    (labeled by its first day)."""
-    wells = pd.read_csv(path, usecols=["BHID", "DATE", "WATER_LEVEL"], parse_dates=["DATE"])
-    wells["depth_cm"] = wells["WATER_LEVEL"] * unit_to_cm
-    wells["month"] = wells["DATE"].dt.to_period("M").dt.to_timestamp()
-    return wells
+    """Daily depth of every well as a long table (well, date, depth_cm; positive below the surface): NaN levels are
+    dropped and the duplicate visits of a day are reduced to their median."""
+    wells = pd.read_csv(path, usecols=["BHID", "DATE", "WATER_LEVEL"], parse_dates=["DATE"]).dropna(subset=["WATER_LEVEL"])
+    daily = wells.groupby(["BHID", "DATE"])["WATER_LEVEL"].median() * unit_to_cm
+    return daily.rename("depth_cm").reset_index().rename(columns={"BHID": "well", "DATE": "date"})
 
 
-def monthly_median(wells):
-    """Monthly median depth of each well (months x wells)."""
-    return wells.dropna(subset=["depth_cm"]).pivot_table(index="month", columns="BHID", values="depth_cm", aggfunc="median")
+def robust_outliers(s, rz_max):
+    """True where |x - median| / (1.4826 * MAD) > rz_max. With MAD == 0 nothing is flagged (no division by zero)."""
+    dev = s - s.median()
+    mad = dev.abs().median()
+    if mad == 0:
+        return pd.Series(False, index=s.index)
+    return dev.abs() / (1.4826 * mad) > rz_max
 
 
-def spearman_table(pred_table, wells_table, stats, min_n):
-    """Spearman, for each well and statistic, on the months where both have a value (z-scores do not change ranks)."""
+def flag_outliers(wells, rz_max):
+    """The table of load_wells with the boolean column outlier (robust_outliers of each well)."""
+    flags = wells.groupby("well", sort=False)["depth_cm"].transform(lambda s: robust_outliers(s, rz_max))
+    return wells.assign(outlier=flags.astype(bool))
+
+
+def well_days(index, t0):
+    """Days since t0 of a date index (the time of the well cycles)."""
+    return (index - t0).days.to_numpy(float)
+
+
+def fit_well_harmonic(clean, t0, k):
+    """OLS coefficients of k annual harmonics, without trend, of a well's depth (series indexed by date)."""
+    return np.linalg.lstsq(design_matrix(well_days(clean.index, t0), k), clean.to_numpy(float), rcond=None)[0]
+
+
+def well_harmonic(index, coef, t0, k):
+    """Harmonic cycle of a well (fit_well_harmonic) on the dates of index."""
+    return pd.Series(design_matrix(well_days(index, t0), k) @ coef, index=index)
+
+
+def well_monthly_median(clean):
+    """Median depth of each calendar month (1-12) of a well."""
+    return clean.groupby(clean.index.month).median()
+
+
+def well_month_curve(index, monthly):
+    """The monthly median cycle (well_monthly_median) on the dates of index."""
+    return pd.Series(monthly.reindex(index.month).to_numpy(), index=index)
+
+
+def robust_sigma(resid):
+    """Constant sigma of a residual: sqrt(pi / 2) times the mean of |r| winsorized at 3 MAD."""
+    r = np.asarray(resid, float)
+    mad = 1.4826 * np.median(np.abs(r - np.median(r)))
+    return ABS_TO_SD * np.mean(np.minimum(np.abs(r), 3 * mad))
+
+
+def month_position(index):
+    """Continuous position within the calendar months of a date index (1 = middle of January, 12 = middle of December)."""
+    return index.month + (index.day - 0.5) / index.days_in_month - 0.5
+
+
+def spearman_windows(well_series, pred_daily, windows, min_n):
+    """Spearman between each visit of a well (series indexed by date) and the median of the daily predictions in a
+    window centered on the visit (rolling over the given number of days, complete windows only), for each window of
+    windows (name -> days). Rows: window, n, rho, p, first, last. rho and p only with n >= min_n and a non-constant
+    well and prediction, else NaN (n is kept)."""
     rows = []
-    for well in wells_table:
-        for stat in stats:
-            pair = pd.concat([pred_table[stat], wells_table[well]], axis=1).dropna()
-            valid = len(pair) >= min_n and pair.nunique().min() > 1   # a constant well (always flowing) has no rank
-            rho, p = spearmanr(pair.iloc[:, 0], pair.iloc[:, 1]) if valid else (float("nan"), float("nan"))
-            rows.append({"well": well, "prediction": stat, "n_months": len(pair), "rho": rho, "p": p,
-                         "first_month": pair.index.min(), "last_month": pair.index.max()})
-    return pd.DataFrame(rows, columns=["well", "prediction", "n_months", "rho", "p", "first_month", "last_month"])
-
-
-def climatology(series, z_max, min_months):
-    """Median of each calendar month (1..12): monthly values with |z-score| above z_max are left out and a calendar
-    month needs at least min_months distinct year-months."""
-    kept = series[zscore(series).abs() <= z_max]
-    by_calendar_month = kept.groupby(kept.index.month)
-    median = by_calendar_month.median().round(6)   # float noise would break ties between months
-    return median.where(by_calendar_month.size() >= min_months).reindex(range(1, 13))
-
-
-def cycle_table(pred_table, wells_table, stats, z_max, min_months):
-    """Seasonal cycle (climatology) of each modeled statistic (columns pred_<stat>) and of each well."""
-    table = pd.concat({f"pred_{stat}": climatology(pred_table[stat], z_max, min_months) for stat in stats}
-                      | {well: climatology(wells_table[well].dropna(), z_max, min_months) for well in wells_table}, axis=1)
-    return table.rename_axis("month")
-
-
-def cycle_spearman(table, wells_list, stats):
-    """Spearman of the seasonal cycle of each well in wells_list with that of each modeled statistic (over the calendar
-    months where both have a value); every series also gets the month of its deepest and shallowest median."""
-    rows = []
-    for name in [f"pred_{s}" for s in stats] + wells_list:
-        s = table[name].dropna()
-        row = {"series": name, "n_months": len(s), "month_max_depth": s.idxmax(), "month_min_depth": s.idxmin()}
-        if name in wells_list:
-            for stat in stats:
-                pair = table[[f"pred_{stat}", name]].dropna()
-                row[f"rho_{stat}"], row[f"p_{stat}"] = spearmanr(pair.iloc[:, 0], pair.iloc[:, 1])
-        rows.append(row)
-    columns = ["series", "n_months", "month_max_depth", "month_min_depth"] + [f"{v}_{s}" for s in stats for v in ("rho", "p")]
-    return pd.DataFrame(rows).reindex(columns=columns)
-
-
-def well_matrix(table, wells_list):
-    """Spearman rho and p between every pair of wells (columns of table), each pair on the rows where both have a value."""
-    rho_m = pd.DataFrame(index=wells_list, columns=wells_list, dtype=float)
-    p_m = rho_m.copy()
-    for a in wells_list:
-        for b in wells_list:
-            pair = table[[a, b]].dropna()
-            rho_m.loc[a, b], p_m.loc[a, b] = spearmanr(pair[a], pair[b]) if a != b else (1.0, 0.0)
-    return rho_m.rename_axis("well"), p_m.rename_axis("well")
-
-
-def cross_correlation(pred_table, wells_table, shift, lags, stats, min_n):
-    """Spearman of each well with the modeled statistics shifted by every lag (shift(pred_table, lag)); rows also flag
-    the lag of largest |rho| of each well and statistic (best_lag)."""
-    table = pd.concat({lag: spearman_table(shift(pred_table, lag), wells_table, stats, min_n) for lag in lags},
-                      names=["lag_months"]).reset_index("lag_months").reset_index(drop=True)
-    table = table[["well", "prediction", "lag_months", "n_months", "rho", "p"]]
-    best = table.dropna(subset=["rho"]).groupby(["well", "prediction"])["rho"].transform(lambda r: r.abs() == r.abs().max())
-    table["best_lag"] = best.reindex(table.index).fillna(False).astype(bool)
-    return table
-
-
-def anomalies(monthly, cycle_tab):
-    """Each monthly value minus the seasonal cycle of its series for that calendar month."""
-    baseline = cycle_tab.reindex(columns=monthly.columns).reindex(monthly.index.month).set_axis(monthly.index)
-    return monthly - baseline
+    for name, days in windows.items():
+        pw = pred_daily.rolling(days, center=True, min_periods=days).median().reindex(well_series.index)
+        pair = pd.DataFrame({"well": well_series, "pred": pw}).dropna()
+        valid = len(pair) >= min_n and pair.nunique().min() > 1
+        rho, p = spearmanr(pair["well"], pair["pred"]) if valid else (float("nan"), float("nan"))
+        rows.append({"window": name, "n": len(pair), "rho": rho, "p": p, "first": pair.index.min(),
+                     "last": pair.index.max()})
+    return pd.DataFrame(rows)
 
 
 def load_manual(path):
@@ -198,67 +245,8 @@ def spi_table(monthly, qs, ref_years=(2002, 2025), zero_mm=0.1, clip=3.0, min_no
 
 
 # ---------------------------------------------------------------- C2. monthly z-score of the water table level
-ABS_TO_SD = np.sqrt(np.pi / 2)   # standard deviation of a normal variable from the mean of its absolute value
-
-
-def design_matrix(t, k, period_days=365.25):
-    """Columns 1, cos(2 pi j t / P), sin(2 pi j t / P) for j = 1..k (t in days)."""
-    columns = [np.ones_like(t)]
-    for j in range(1, k + 1):
-        w = 2 * np.pi * j * t / period_days
-        columns += [np.cos(w), np.sin(w)]
-    return np.column_stack(columns)
-
-
-def fit_harmonic(t, y, k, k_sigma, period_days=365.25, sigma_floor=0.1):
-    """Seasonal mean curve of y (least squares on k harmonics, no trend) and seasonal scale of its residual: sigma is
-    sqrt(pi / 2) times the harmonic fit (k_sigma harmonics) of the absolute residual, never below sigma_floor times
-    the global standard deviation of the residual."""
-    coef = np.linalg.lstsq(design_matrix(t, k, period_days), y, rcond=None)[0]
-    resid = y - design_matrix(t, k, period_days) @ coef
-    sigma_global = float(np.std(resid, ddof=1))
-    coef_sigma = np.linalg.lstsq(design_matrix(t, k_sigma, period_days), np.abs(resid), rcond=None)[0]
-    return {"k": k, "k_sigma": k_sigma, "period_days": period_days, "coef": coef, "coef_sigma": coef_sigma,
-            "sigma_global": sigma_global, "floor": sigma_floor * sigma_global}
-
-
-def predict_harmonic(model, t):
-    """(seasonal curve, seasonal sigma, number of days with sigma at the floor) of a fit_harmonic model at days t."""
-    curve = design_matrix(t, model["k"], model["period_days"]) @ model["coef"]
-    raw = ABS_TO_SD * (design_matrix(t, model["k_sigma"], model["period_days"]) @ model["coef_sigma"])
-    return curve, np.maximum(raw, model["floor"]), int((raw < model["floor"]).sum())
-
-
-def aggregate(s, min_coverage):
-    """Monthly mean (month-end index) of a daily series; months whose coverage (days with a value over the days of the
-    calendar month, also at the ends) is below min_coverage are dropped. Returns (kept, dropped) tables."""
-    res = s.resample("ME")
-    out = pd.DataFrame({"mean": res.mean(), "n_days": res.count()})
-    out["coverage"] = out["n_days"] / out.index.days_in_month
-    keep = (out["coverage"] >= min_coverage - 1e-12) & out["mean"].notna()
-    return out[keep].copy(), out[~keep].copy()
-
-
-def analyze_anomalies(daily, k=3, k_sigma=3, period_days=365.25, sigma_floor=0.1, min_coverage=0.8):
-    """Standardized anomaly of a daily level series (m): z = (level - seasonal curve) / seasonal sigma (fit_harmonic),
-    and its monthly mean on the months with enough coverage. Returns a dict: table (daily level, curve, anomaly,
-    sigma, z), z (daily), zm (monthly z), zm_table, model, sigma_global, n_floor, sd_z (by calendar month), n, n_eff
-    (effective size from the lag-1 autocorrelation of the anomaly), first, last."""
-    idx = daily.index
-    t = (idx - idx[0]).days.to_numpy().astype(float)
-    y = daily.to_numpy()
-    model = fit_harmonic(t, y, k, k_sigma, period_days, sigma_floor)
-    curve, sigma, n_floor = predict_harmonic(model, t)
-    resid = y - curve
-    z = pd.Series(resid / sigma, index=idx)
-    table = pd.DataFrame({"level_m": y, "seasonal_curve_m": curve, "anomaly_m": resid, "seasonal_sigma_m": sigma,
-                          "z": z.to_numpy()}, index=idx)
-    full = pd.Series(resid, index=idx).reindex(pd.date_range(idx.min(), idx.max(), freq="D"))
-    r1 = float(full.autocorr(lag=1))
-    zm_table, _ = aggregate(z, min_coverage)
-    return {"table": table, "z": z, "zm": zm_table["mean"].rename("z_monthly"), "zm_table": zm_table, "model": model,
-            "sigma_global": model["sigma_global"], "n_floor": n_floor, "sd_z": z.groupby(idx.month).std(),
-            "n": len(y), "n_eff": len(y) * (1 - r1) / (1 + r1), "first": idx.min(), "last": idx.max()}
+# (design_matrix, fit_harmonic, predict_harmonic, aggregate, analyze_anomalies and ABS_TO_SD live in the shared section
+# at the top of this module, since step 9 uses them first)
 
 
 def contiguous_window(zm, index):

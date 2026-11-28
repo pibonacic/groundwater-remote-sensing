@@ -1,36 +1,51 @@
 """Step 9: validate the modeled water table back in time (08_predictions) against independent wells of the basin
-(Collahuasi). Both series are compared by Spearman rank correlation on monthly values (monthly min, median and max of
-the daily predictions against the monthly median of each well, on the months where both have a value) and on their
-seasonal cycles, also lagged by up to +-MAX_LAG_MONTHS (cross-correlation). Depth is turned into water table altitude (m a.s.l.) with the surface altitude of each well and
-site; ranks do not change, so the correlations are computed on depth and checked on altitude."""
+(Collahuasi), comparing seasonal cycles, anomalies and Spearman rank correlations.
+Flow:
+1. Wells cleaning (every well): NaN levels are dropped, the duplicate visits of a day are reduced to their median
+   (depth in cm) and the visits with |robust z| > RZ_MAX, z = (x - median) / (1.4826 MAD), are flagged as outliers
+   (none if MAD is 0).
+2. Predictions: the whole daily record of 08, with its harmonic seasonal cycle and standardized anomaly z
+   (analyze_anomalies, K_PRED harmonics and a seasonal sigma of K_SIGMA_PRED harmonics).
+3. Focus well (FOCUS_WELL): OLS harmonic cycle of K_WELL harmonics without trend and median of each calendar month, both on
+   its clean record. Anomalies are divided by a constant robust sigma per cycle (sqrt(pi / 2) times the mean of |r|
+   winsorized at 3 MAD). Spearman of the observations and of both z series against the centered rolling median of the
+   predictions (of their daily z for the anomalies) in the windows of WINDOWS, over the period shared by well and
+   predictions. Two figures: the visits by calendar month with the series and anomalies (A, B, C) and the Spearman heatmap.
+4. Spearman of every well (clean observations only) against the centered rolling median of the predictions in each
+   window, with at least MIN_VISITS visits and a non-constant well; heatmap wells x windows.
+5. Seasonal cycle of WELLS_TO_PLOT and of the predictions as z-score, depth and water table altitude: harmonic cycle
+   (line) and monthly median (markers) of the wells and harmonic cycle of the predictions, over their whole records.
+6. Manual measurements of the user in Collahuasi wells against the observed depth of the site piezometer.
+7. Summary.
+Ranks do not change with altitude (a decreasing linear function of depth), so the correlations are computed on depth."""
 import numpy as np
 import pandas as pd
 
 import config as cfg
 from functions.data import load_piezometer, load_table, normalize_piezometer, save_table
-from functions.plots import (corr_heatmap, lag_heatmap, manual_measurements_plot, seasonal_cycle_plot,
-                             well_validation_plot, wells_cycle_plot, wells_series_plot)
-from functions.validation import (anomalies, cross_correlation, cycle_spearman, cycle_table, load_manual,
-                                  load_wells, monthly_median, site_altitude, spearman_table, well_matrix,
-                                  wells_altitude, zscore)
+from functions.plots import (corr_heatmap, focus_measurements_figure, focus_spearman_figure, manual_measurements_plot,
+                             seasonal_cycle_figure)
+from functions.validation import (analyze_anomalies, fit_well_harmonic, flag_outliers, load_manual, load_wells,
+                                  month_position, predict_harmonic, robust_sigma, site_altitude, spearman_windows,
+                                  well_harmonic, well_month_curve, well_monthly_median)
 
 SITE = "sdh1"
-WELLS_TO_PLOT = ['HPS-11', 'HPS-16']   # wells drawn in the figure (the correlations are computed for every well)
+FOCUS_WELL = "HPS-11"                  # well of the detailed analysis (step 3)
+WELLS_TO_PLOT = ["HPS-11", "HPS-16"]   # wells of the seasonal cycle figure and of the manual measurements figure
 WELLS_PATH = cfg.RAW_DIR / "groundwater" / "collahuasi_wells_cleaned_long.csv"
 MANUAL_PATH = cfg.RAW_DIR / "groundwater" / "SDH_punteras_collahuasi_mediciones_manuales.xlsx"   # user's field visits
-WELLS_UNIT_TO_CM = 100.0     # WATER_LEVEL is a depth in m
-MIN_MONTHS = 10              # minimum coincident months to compute a correlation
-ALPHA = 0.05                 # p below this is marked in the heatmap
-Z_LIMIT = 3                  # the all-wells figure shows z-scores from -Z_LIMIT to Z_LIMIT ...
-RAW_LIMIT_CM = 150           # ... depths down to RAW_LIMIT_CM and altitudes down to the lowest well surface minus
-                             # RAW_LIMIT_CM (values beyond are triangles on the edge)
-STATS = ["min", "median", "max"]   # modeled monthly statistics: correlated with the wells; figures draw the median and the min-max band
-CYCLE_Z_MAX = 3              # seasonal cycle: monthly values with |z-score| above this are left out ...
-CYCLE_MIN_MONTHS = 2         # ... and a calendar month needs at least this many distinct year-months
-CYCLE_VALID_MONTHS = 11      # a well's seasonal cycle is compared with the predictions only with this many months
-CYCLE_PERIOD = "full"        # months of the wells used for their seasonal cycle: "full" (whole Collahuasi record) or
-                             # "shared" (only the months of the predictions); the modeled cycle always uses the shared months
-MAX_LAG_MONTHS = 3           # cross-correlation lags: -MAX_LAG_MONTHS..MAX_LAG_MONTHS (positive: the well lags the model)
+WELLS_UNIT_TO_CM = 100       # WATER_LEVEL is a depth in m
+RZ_MAX = 6.0                 # visits with |robust z| above this are outliers
+K_WELL = 2                   # harmonics of the seasonal cycle of the wells
+K_PRED, K_SIGMA_PRED = 3, 3  # harmonics of the seasonal cycle and of the seasonal sigma of the predictions
+T0 = pd.Timestamp("2001-01-01")   # origin of t of the well cycles (only changes the phase of the coefficients)
+WINDOWS = {"±15 d": 31, "±7 d": 15, "same day": 1}   # days of the rolling median of the predictions, centered on the visit
+MIN_VISITS = 10              # minimum visits to compute a Spearman correlation
+ALPHA = 0.05                 # p below this is marked in the heatmap of all wells
+FOCUS_YLIM = (40, 80)        # depth range (cm) of the focus well by calendar month; visits beyond are triangles on the edge
+Z_LIMIT = 3                  # the anomalies panel of the focus well shows z-scores from -Z_LIMIT to Z_LIMIT
+YEAR_WELL = pd.date_range("2001-01-01", "2001-12-31", freq="D")   # non-leap years of the daily seasonal curves; both start
+YEAR_PRED = pd.date_range("2013-01-01", "2013-12-31", freq="D")   # 12 years (4383 days) apart: the same phase for the wells
 
 # Surface altitude (m a.s.l.) of the sites and of the Collahuasi wells (corrected_hgt of tabla_8_4_punteras, puntera
 # with the prefix "HPS-", rounded to cm). Wells missing here have no altitude series.
@@ -45,188 +60,96 @@ WELL_ALTITUDE = {
     "HPS-40": 3825.88,
 }
 
-assert CYCLE_PERIOD in ("full", "shared"), CYCLE_PERIOD
 out_dir = cfg.out_dir(SITE, "09_validation_wells")
 tables_dir, figures_dir = out_dir / "tables", out_dir / "figures"
 figures_dir.mkdir(parents=True, exist_ok=True)
-LAGS = range(-MAX_LAG_MONTHS, MAX_LAG_MONTHS + 1)
-well_alt = lambda depth_cm: wells_altitude(depth_cm, WELL_ALTITUDE)
 site_alt = lambda depth_cm: site_altitude(depth_cm, SITE_ALTITUDE[SITE])
+focus = FOCUS_WELL.lower()   # prefix of the focus well files
 
-# 1. Independent wells: depth (cm, positive below the surface) per day and well, then the monthly median of each well
-#    (1-2 visits a month). Months are labeled by their first day.
-wells = load_wells(WELLS_PATH, WELLS_UNIT_TO_CM)
-wells_monthly = monthly_median(wells)
+# 1. Wells cleaning (every well): daily depth in cm and outlier flag, saved for every visit.
+wells = flag_outliers(load_wells(WELLS_PATH, WELLS_UNIT_TO_CM), RZ_MAX)
+save_table(wells.set_index("date").loc[:, ["well", "depth_cm", "outlier"]], tables_dir / "wells_daily.csv")
+clean_wells = {well: g.loc[~g["outlier"]].set_index("date")["depth_cm"] for well, g in wells.groupby("well")}
 
-# 2. Daily predictions of 08 (point prediction, scheme PARTITION) over the period of the wells, aggregated by month,
-#    as depth and as altitude (aggregated from the daily altitude, so its min is the day of the deepest level).
-pred = load_table(cfg.out_dir(SITE, "08_predictions") / "predictions.csv")["pred"]
-first, last = wells["DATE"].min(), wells["DATE"].max()
-pred = pred.loc[first:last].dropna()
-by_month = pred.index.to_period("M").to_timestamp().rename("month")
-pred_monthly = pred.groupby(by_month).agg(STATS)
-pred_monthly_alt = site_alt(pred).groupby(by_month).agg(STATS)
-wells_monthly_all = wells_monthly                 # whole record of the wells
-wells_monthly = wells_monthly.loc[pred_monthly.index.min():pred_monthly.index.max()]
-wells_cycle_source = wells_monthly_all if CYCLE_PERIOD == "full" else wells_monthly   # months of the wells' cycle
+# 2. Predictions of 08 (point prediction, whole daily record) and their seasonal cycle and anomaly.
+pred = load_table(cfg.out_dir(SITE, "08_predictions") / "predictions.csv")["pred"].dropna()
+res = analyze_anomalies(pred, k=K_PRED, k_sigma=K_SIGMA_PRED)
 
-# 3. Spearman, for each well and statistic, on the months where both have a value (z-scores do not change ranks).
-corr = spearman_table(pred_monthly, wells_monthly, STATS, MIN_MONTHS)
-save_table(corr, tables_dir / "spearman_monthly.csv")
-save_table(pred_monthly.join(wells_monthly, how="outer"), tables_dir / "monthly_series_depth_cm.csv")
-save_table(pred_monthly_alt.join(well_alt(wells_monthly), how="outer"), tables_dir / "monthly_series_altitude_masl.csv")
+# 3. Focus well. Visits s (every visit, flagged by out) and clean record; period shared with the predictions s0..s1.
+s = wells.loc[wells["well"] == FOCUS_WELL].set_index("date")["depth_cm"]
+out = wells.loc[wells["well"] == FOCUS_WELL].set_index("date")["outlier"]
+clean = s[~out]
+s0, s1 = max(s.index.min(), pred.index.min()), min(s.index.max(), pred.index.max())
 
-# 4. Figures on every month of the period (months without a value are NaN, so the lines are cut where a well skips
-#    a month). z-scores: each depth series over its own months in the period.
-months = pd.date_range(pred_monthly.index.min(), pred_monthly.index.max(), freq="MS", name="month")
-pred_plot, wells_plot = pred_monthly.reindex(months), wells_monthly.reindex(months).dropna(axis=1, how="all")
-pred_plot_alt, wells_plot_alt = pred_monthly_alt.reindex(months), well_alt(wells_plot)
-span = f"{months.min():%Y-%m} to {months.max():%Y-%m}"
+# 3a. Seasonal cycles of the well on the clean record: OLS harmonic and median of each calendar month. Anomaly of each
+#     clean visit with respect to each cycle, divided by a constant robust sigma.
+coef = fit_well_harmonic(clean, T0, K_WELL)
+monthly = well_monthly_median(clean)
+anomaly_h = clean - well_harmonic(clean.index, coef, T0, K_WELL)
+anomaly_m = clean - well_month_curve(clean.index, monthly)
+sigma_h, sigma_m = robust_sigma(anomaly_h), robust_sigma(anomaly_m)
+z_h, z_m = anomaly_h / sigma_h, anomaly_m / sigma_m
+anomalies = pd.DataFrame({
+    "depth_cm": s, "outlier": out,
+    "harmonic_cm": well_harmonic(s.index, coef, T0, K_WELL), "monthly_median_cm": well_month_curve(s.index, monthly),
+}).assign(z_harmonic=lambda d: (d["depth_cm"] - d["harmonic_cm"]) / sigma_h,
+          z_monthly_median=lambda d: (d["depth_cm"] - d["monthly_median_cm"]) / sigma_m,
+          sigma_harmonic_cm=sigma_h, sigma_monthly_median_cm=sigma_m).rename_axis("date")
+save_table(anomalies, tables_dir / f"{focus}_anomalies.csv")   # outliers also get a z (same cycle and sigma, not used in the fits)
 
-# 4a. The chosen wells against the monthly min, median and max of the predictions.
-missing = [w for w in WELLS_TO_PLOT if w not in wells_plot]
-assert not missing, f"wells without data in the period: {missing}"
-shown = wells_plot[WELLS_TO_PLOT]
-well_validation_plot(pred_plot.apply(zscore), shown.apply(zscore), pred_plot, shown, pred_plot_alt,
-                     wells_plot_alt[WELLS_TO_PLOT],
-                     f"{SITE} ({cfg.PARTITION}): monthly modeled water table vs Collahuasi wells, {span}").savefig(
-    figures_dir / "validation_series.png", dpi=150)
+# 3b. Spearman in the shared period: observations against the rolling median of the predictions, anomalies against that
+#     of the daily z of the predictions.
+series = {"Observations (cm)": (clean, pred),
+          "Anomalies z\n(vs harmonic cycle)": (z_h, res["z"]),
+          "Anomalies z\n(vs monthly median)": (z_m, res["z"])}
+focus_tables = {name: spearman_windows(w.loc[s0:s1], p, WINDOWS, MIN_VISITS).set_index("window")
+                for name, (w, p) in series.items()}
+R, P, N = (pd.DataFrame({name: t[col] for name, t in focus_tables.items()}).T for col in ("rho", "p", "n"))
+focus_spearman = pd.concat(focus_tables, names=["series"]).reset_index()
+focus_spearman["series"] = focus_spearman["series"].str.replace("\n", " ")
+save_table(focus_spearman[["series", "window", "rho", "p", "n"]].set_index("series"), tables_dir / f"{focus}_spearman.csv")
 
-# 4b. Every well with data in the period, with the modeled monthly median and min-max as reference.
-plotted_surfaces = [WELL_ALTITUDE[w] for w in wells_plot if w in WELL_ALTITUDE]
-wells_series_plot(wells_plot.apply(zscore), wells_plot, wells_plot_alt.dropna(axis=1, how="all"),
-                  pred_plot.apply(zscore), pred_plot, pred_plot_alt,
-                  f"{SITE} ({cfg.PARTITION}): Collahuasi wells (monthly median) and modeled monthly median and min-max, {span}",
-                  z_limit=Z_LIMIT, raw_limit=RAW_LIMIT_CM,
-                  alt_limit=round(min(plotted_surfaces) - RAW_LIMIT_CM / 100, 2)).savefig(
-    figures_dir / "wells_series.png", dpi=150)
+focus_measurements_figure(FOCUS_WELL, s, out, clean, coef, monthly, pred, res, s0, s1, sigma_h, sigma_m, z_h, z_m, T0,
+                          K_WELL, K_PRED, K_SIGMA_PRED, RZ_MAX, FOCUS_YLIM, Z_LIMIT).savefig(
+    figures_dir / f"{focus}_measurements_by_month.png", dpi=150)
+focus_spearman_figure(FOCUS_WELL, R, P, N, s0, s1, K_WELL).savefig(figures_dir / f"{focus}_spearman_heatmap.png", dpi=150)
 
-# 4c. Spearman of every well with the monthly min, median and max (dot: p < ALPHA).
-rho = corr.pivot(index="well", columns="prediction", values="rho")[STATS].dropna(how="all")
-significant = corr.pivot(index="well", columns="prediction", values="p")[STATS].reindex(rho.index) < ALPHA
-corr_heatmap({"modeled monthly statistic": (rho, significant)},
-             f"{SITE} ({cfg.PARTITION})\nSpearman, modeled vs wells\n(monthly, {span})",
-             dot_label=f"p < {ALPHA}").savefig(figures_dir / "spearman_heatmap.png", dpi=150)
+# 4. Spearman of every well (clean observations) against the centered rolling median of the predictions: each well on
+#    its days that fall in the record of the predictions. rho and p need MIN_VISITS visits and a non-constant well.
+spearman_wells = pd.concat({well: spearman_windows(depth, pred, WINDOWS, MIN_VISITS).set_index("window")
+                            for well, depth in clean_wells.items()}, names=["well"]).reset_index()
+save_table(spearman_wells.set_index("well"), tables_dir / "spearman_wells.csv")
+rho = spearman_wells.pivot(index="well", columns="window", values="rho")[list(WINDOWS)].dropna(how="all")
+significant = spearman_wells.pivot(index="well", columns="window", values="p")[list(WINDOWS)].reindex(rho.index) < ALPHA
+corr_heatmap({"window of the predictions": (rho, significant)},
+             f"{SITE} ({cfg.PARTITION})\nSpearman, wells vs modeled\n(centered rolling median, {pred.index.min():%Y-%m} "
+             f"to {pred.index.max():%Y-%m})", dot_label=f"p < {ALPHA}").savefig(figures_dir / "spearman_heatmap.png", dpi=150)
 
-# 5. Seasonal cycle: median of each calendar month over every year, for each well (monthly median over the months
-#    set by CYCLE_PERIOD: whole record, also before the predictions, or only the shared months) and each modeled
-#    monthly statistic (period shared with the wells).
-#    Monthly values with |z| > CYCLE_Z_MAX (z over the series' own months) are left out; a calendar month is kept
-#    only with at least CYCLE_MIN_MONTHS distinct year-months. Depth and altitude cycles are computed the same way.
-cycle = cycle_table(pred_monthly, wells_cycle_source.dropna(axis=1, how="all"), STATS, CYCLE_Z_MAX, CYCLE_MIN_MONTHS)
-cycle_alt = cycle_table(pred_monthly_alt, well_alt(wells_cycle_source).dropna(axis=1, how="all"), STATS,
-                        CYCLE_Z_MAX, CYCLE_MIN_MONTHS)
-cycle_span = f"{wells_cycle_source.index.min():%Y-%m} to {wells_cycle_source.index.max():%Y-%m}"
-save_table(cycle, tables_dir / "seasonal_cycle_depth_cm.csv")
-save_table(cycle_alt, tables_dir / "seasonal_cycle_altitude_masl.csv")
+# 5. Seasonal cycle by calendar month of WELLS_TO_PLOT and of the predictions (z-score, depth, altitude). Wells: OLS
+#    harmonic cycle (daily over a non-leap year, line) and monthly median per calendar month (markers), both on the clean
+#    whole record. Predictions: the harmonic cycle of analyze_anomalies over the whole record. Each curve in the z
+#    panel uses its own mean and standard deviation. Altitude: surface of the well (or of the site) minus the depth.
+harmonic = pd.DataFrame({"predictions": predict_harmonic(res["model"], (YEAR_PRED - pred.index[0]).days.to_numpy(float))[0]},
+                        index=pd.Index(month_position(YEAR_WELL), name="month_position"))   # same positions for both years
+monthly_median = pd.DataFrame(index=pd.RangeIndex(1, 13, name="month"))
+for well in WELLS_TO_PLOT:
+    depth = clean_wells[well]
+    harmonic[well] = well_harmonic(YEAR_WELL, fit_well_harmonic(depth, T0, K_WELL), T0, K_WELL).to_numpy()
+    monthly_median[well] = well_monthly_median(depth).reindex(monthly_median.index)
+zscore = lambda table: (table - table.mean()) / table.std()
+surface = {well: WELL_ALTITUDE.get(well, np.nan) for well in WELLS_TO_PLOT} | {"predictions": SITE_ALTITUDE[SITE]}
+altitude = lambda table: table.apply(lambda col: site_altitude(col, surface[col.name]))   # wells without altitude: NaN
+save_table(harmonic.reset_index().set_axis(pd.RangeIndex(1, len(harmonic) + 1, name="day_of_year")),
+           tables_dir / "seasonal_cycle_harmonic.csv")
+save_table(monthly_median, tables_dir / "seasonal_cycle_monthly_median.csv")
+seasonal_cycle_figure(harmonic.index.to_numpy(),
+                      (zscore(harmonic), harmonic, altitude(harmonic)),
+                      (zscore(monthly_median), monthly_median, altitude(monthly_median)),
+                      f"{SITE} ({cfg.PARTITION}): seasonal cycle, predictions "
+                      f"{pred.index.min():%Y-%m} to {pred.index.max():%Y-%m} (harmonic k = {K_PRED}) vs Collahuasi wells "
+                      f"(whole record, without outliers)", "predictions").savefig(figures_dir / "seasonal_cycle.png", dpi=150)
 
-pred_cols = [f"pred_{stat}" for stat in STATS]
-pred_cycle = cycle[pred_cols].set_axis(STATS, axis=1)
-pred_cycle_alt = cycle_alt[pred_cols].set_axis(STATS, axis=1)
-shown_cycle = cycle.reindex(columns=WELLS_TO_PLOT)
-seasonal_cycle_plot(pred_cycle.apply(zscore), shown_cycle.apply(zscore), pred_cycle, shown_cycle, pred_cycle_alt,
-                    cycle_alt.reindex(columns=WELLS_TO_PLOT),
-                    f"{SITE} ({cfg.PARTITION}): seasonal cycle, modeled {span} vs Collahuasi wells "
-                    f"{cycle_span} ({CYCLE_PERIOD})\n"
-                    f"(|z| <= {CYCLE_Z_MAX}, >= {CYCLE_MIN_MONTHS} year-months per month)").savefig(
-    figures_dir / "seasonal_cycle.png", dpi=150)
-
-# 6. Seasonal cycle of each well against that of the modeled min, median and max: Spearman over the calendar months
-#    where both have a value, for the wells with at least CYCLE_VALID_MONTHS months (constant cycles, flowing wells
-#    at depth 0, are left out). Each series also gets the month of its deepest and shallowest median. Prediction
-#    rows carry only these descriptors.
-valid_wells = [w for w in cycle.columns.drop(pred_cols)
-               if cycle[w].notna().sum() >= CYCLE_VALID_MONTHS and cycle[w].nunique() > 1]   # constant: flowing well
-if not valid_wells:   # e.g. CYCLE_PERIOD = "shared": too few years per calendar month
-    print(f"no well has >= {CYCLE_VALID_MONTHS} months in its seasonal cycle ({CYCLE_PERIOD}): "
-          f"the cycle correlation figures are skipped")
-
-cycle_corr = cycle_spearman(cycle, valid_wells, STATS)
-save_table(cycle_corr, tables_dir / "seasonal_cycle_spearman.csv")
-
-wells_corr = cycle_corr.set_index("series").loc[valid_wells]
-if valid_wells:
-    corr_heatmap({"modeled climatology": (wells_corr[[f"rho_{s}" for s in STATS]].set_axis(STATS, axis=1),
-                                          wells_corr[[f"p_{s}" for s in STATS]].set_axis(STATS, axis=1) < ALPHA)},
-                 f"{SITE} ({cfg.PARTITION})\nSpearman of seasonal cycles\n(wells with >= {CYCLE_VALID_MONTHS} months)",
-                 dot_label=f"p < {ALPHA}").savefig(figures_dir / "seasonal_cycle_spearman.png", dpi=150)
-
-# 6a. Seasonal cycle of every valid well (no predictions).
-valid_cycle = cycle[valid_wells]
-if valid_wells:
-    wells_cycle_plot(valid_cycle.apply(zscore), valid_cycle,
-                     cycle_alt.reindex(columns=valid_wells).dropna(axis=1, how="all"),
-                     f"{SITE}: seasonal cycle of the Collahuasi wells with >= {CYCLE_VALID_MONTHS} months, "
-                     f"{cycle_span} ({CYCLE_PERIOD})\n"
-                     f"(monthly median, |z| <= {CYCLE_Z_MAX}, >= {CYCLE_MIN_MONTHS} year-months per month)").savefig(
-        figures_dir / "wells_seasonal_cycle.png", dpi=150)
-
-# 6b. Spearman matrix between the seasonal cycles of the valid wells, each pair on the calendar months where both
-#     have a value (rho in one CSV, p in another). The figure shows the lower triangle; the diagonal is gray and the
-#     repeated upper half is blank.
-well_rho, well_p = well_matrix(cycle, valid_wells)
-save_table(well_rho, tables_dir / "wells_seasonal_cycle_spearman.csv")
-save_table(well_p, tables_dir / "wells_seasonal_cycle_spearman_p.csv")
-diagonal = pd.DataFrame(np.eye(len(valid_wells), dtype=bool), index=well_rho.index, columns=well_rho.columns)
-upper = pd.DataFrame(np.triu(np.ones(well_rho.shape, dtype=bool), k=1), index=well_rho.index, columns=well_rho.columns)
-if valid_wells:
-    corr_heatmap({"": (well_rho.mask(diagonal | upper), (well_p < ALPHA) & ~diagonal & ~upper)},
-                 f"{SITE}: Spearman between the seasonal cycles of the Collahuasi wells (>= {CYCLE_VALID_MONTHS} months)",
-                 dot_label=f"p < {ALPHA}", hide=upper).savefig(figures_dir / "wells_seasonal_cycle_spearman.png", dpi=150)
-
-# 6c. Cross-correlation, lags -MAX_LAG_MONTHS..MAX_LAG_MONTHS: the well at month t against the modeled statistic at
-#     t - lag (positive lag: the well follows the model lag months later). Observations: monthly series over the
-#     shared months, at least MIN_MONTHS coincident months. Seasonal cycle: the modeled cycle shifted circularly
-#     (December is followed by January), valid wells only. Rows also flag the lag of largest |rho| of each well and
-#     statistic.
-shift_months = lambda table, lag: table.reindex(months).shift(lag)
-shift_cycle = lambda table, lag: table.apply(lambda col: pd.Series(np.roll(col.to_numpy(), lag), index=col.index))
-xcorr = cross_correlation(pred_monthly, wells_monthly, shift_months, LAGS, STATS, MIN_MONTHS)
-xcorr_cycle = cross_correlation(pred_cycle, cycle[valid_wells], shift_cycle, LAGS, STATS, CYCLE_VALID_MONTHS)
-save_table(xcorr, tables_dir / "crosscorr_monthly.csv")
-save_table(xcorr_cycle, tables_dir / "crosscorr_seasonal_cycle.csv")
-lag_heatmap(xcorr, STATS, ALPHA, f"{SITE} ({cfg.PARTITION}): Spearman, wells at t vs modeled at t - lag (monthly, {span})").savefig(
-    figures_dir / "crosscorr_monthly.png", dpi=150)
-if valid_wells:
-    lag_heatmap(xcorr_cycle, STATS, ALPHA, f"{SITE} ({cfg.PARTITION}): Spearman of seasonal cycles, wells at month m vs modeled at "
-                f"m - lag (circular; wells {cycle_span}, {CYCLE_PERIOD})").savefig(
-        figures_dir / "crosscorr_seasonal_cycle.png", dpi=150)
-
-# 6d. Anomalies over the shared months: each monthly value minus the seasonal cycle of its series for that calendar
-#     month (wells: cycle over CYCLE_PERIOD; predictions: min, median and max against their own cycle). Depth in cm
-#     (positive: deeper than usual) and altitude in m (positive: higher than usual; only wells with surface altitude).
-#     Months whose calendar month has no valid cycle value stay empty.
-pred_anom = anomalies(pred_monthly.reindex(months).set_axis(pred_cols, axis=1), cycle)
-pred_anom_alt = anomalies(pred_monthly_alt.reindex(months).set_axis(pred_cols, axis=1), cycle_alt)
-wells_anom = anomalies(wells_plot, cycle).dropna(axis=1, how="all")
-wells_anom_alt = anomalies(well_alt(wells_plot).dropna(axis=1, how="all"), cycle_alt).dropna(axis=1, how="all")
-anom_table = pd.concat([pd.concat([pred_anom, wells_anom], axis=1).add_suffix("_depth_cm"),
-                        pd.concat([pred_anom_alt, wells_anom_alt], axis=1).add_suffix("_altitude_m")], axis=1)
-save_table(anom_table.dropna(how="all").round(6), tables_dir / "anomalies_monthly.csv")
-
-# Top panel: z-scores of the monthly depth (as in validation_series), not of the anomalies; no min-max band.
-shown_anom = wells_anom.reindex(columns=WELLS_TO_PLOT)
-well_validation_plot(pred_plot.apply(zscore), shown.apply(zscore),
-                     pred_anom.set_axis(STATS, axis=1), shown_anom, pred_anom_alt.set_axis(STATS, axis=1),
-                     wells_anom_alt.reindex(columns=WELLS_TO_PLOT),
-                     f"{SITE} ({cfg.PARTITION}): monthly anomalies from the seasonal cycle, modeled vs Collahuasi "
-                     f"wells, {span}\n(baseline: modeled cycle {span}; wells cycle {cycle_span}, {CYCLE_PERIOD})",
-                     pred_label="modeled {} anomaly", well_label="{} anomaly",
-                     labels=("depth (z-score)", "depth anomaly (cm)", "altitude anomaly (m)"),
-                     zero_lines=True, band=False).savefig(figures_dir / "anomalies_series.png", dpi=150)
-
-# 6e. Spearman between the anomalies of each well and of the modeled min, median and max, on the shared months where
-#     both have a value (at least MIN_MONTHS). Computed on depth; altitude anomalies are depth anomalies / -100 on both
-#     sides, so the ranks and rho are the same.
-corr_anom = spearman_table(pred_anom.set_axis(STATS, axis=1), wells_anom, STATS, MIN_MONTHS)
-save_table(corr_anom, tables_dir / "spearman_anomalies.csv")
-rho_anom = corr_anom.pivot(index="well", columns="prediction", values="rho")[STATS].dropna(how="all")
-significant_anom = corr_anom.pivot(index="well", columns="prediction", values="p")[STATS].reindex(rho_anom.index) < ALPHA
-corr_heatmap({"modeled monthly anomaly": (rho_anom, significant_anom)},
-             f"{SITE} ({cfg.PARTITION})\nSpearman of anomalies,\nmodeled vs wells ({span})",
-             dot_label=f"p < {ALPHA}").savefig(figures_dir / "spearman_anomalies.png", dpi=150)
-
-# 6f. Recent manual measurements of the user in Collahuasi wells (depth from the ground, suelo_a_agua_cm; negative:
+# 6. Recent manual measurements of the user in Collahuasi wells (depth from the ground, suelo_a_agua_cm; negative:
 #     water above the ground) against the observed depth of the site piezometer, from one month before the first
 #     visit to one month after the last. Top: daily; middle: monthly medians placed on day 15; bottom: the daily
 #     values as altitude (surface altitude of the site / well minus depth; wells without surface altitude are left
@@ -267,45 +190,13 @@ manual_measurements_plot(observed, manual, observed_monthly, manual_monthly, win
                          manual_alt=manual_alt).savefig(
     figures_dir / "manual_measurements.png", dpi=150)
 
-# 7. Check: the same correlations on altitude (no outputs). Altitude is a decreasing linear function of depth for
-#    wells and predictions alike, so ranks are reversed on both sides and rho and p do not change; the modeled
-#    min/max swap (the lowest altitude is the deepest level).
-SWAP = {"min": "max", "median": "median", "max": "min"}
-with_altitude = [w for w in wells_monthly if w in WELL_ALTITUDE]
-corr_alt = spearman_table(pred_monthly_alt, well_alt(wells_monthly[with_altitude]), STATS, MIN_MONTHS)
-corr_alt["prediction"] = corr_alt["prediction"].map(SWAP)
-check = corr.merge(corr_alt, on=["well", "prediction"], suffixes=("", "_alt"))
-valid_alt = [w for w in valid_wells if w in WELL_ALTITUDE]
-cycle_corr_alt = cycle_spearman(cycle_alt.rename(columns={f"pred_{s}": f"pred_{SWAP[s]}" for s in STATS}), valid_alt, STATS)
-check_cycle = cycle_corr.set_index("series").loc[valid_alt]
-rho_alt, p_alt = well_matrix(cycle_alt, valid_alt)
-differences = {
-    "monthly rho": (check["rho"] - check["rho_alt"]).abs().max(),
-    "monthly p": (check["p"] - check["p_alt"]).abs().max(),
-    "cycle rho": max((check_cycle[f"rho_{s}"] - cycle_corr_alt.set_index("series").loc[valid_alt, f"rho_{s}"]).abs().max()
-                     for s in STATS),
-    "cycle p": max((check_cycle[f"p_{s}"] - cycle_corr_alt.set_index("series").loc[valid_alt, f"p_{s}"]).abs().max()
-                   for s in STATS),
-    "well matrix rho": (well_rho.loc[valid_alt, valid_alt] - rho_alt).abs().max().max(),
-    "well matrix p": (well_p.loc[valid_alt, valid_alt] - p_alt).abs().max().max(),
-}
-
-# 8. Summary.
-print(f"{SITE} ({cfg.PARTITION}): predictions {pred.index.min().date()} to {pred.index.max().date()}, "
-      f"{len(pred_monthly)} months; {wells_monthly.shape[1]} wells")
-print(corr[corr["well"].isin(WELLS_TO_PLOT)].round({"rho": 3, "p": 3}).to_string(index=False))
-print("all wells, median rho by statistic:", corr.groupby("prediction")["rho"].median().round(3).to_dict())
-print("seasonal cycle (cm):")
-print(cycle[pred_cols + WELLS_TO_PLOT].round(1).to_string())
-print(f"seasonal cycle, {len(valid_wells)} wells with >= {CYCLE_VALID_MONTHS} months:")
-print(cycle_corr.round(3).to_string(index=False))
-for name, table in (("monthly", xcorr), ("seasonal cycle", xcorr_cycle)):
-    best = table[table["best_lag"] & (table["prediction"] == "median")]
-    print(f"cross-correlation ({name}), modeled median, lag of largest |rho|:")
-    print(best[["well", "lag_months", "n_months", "rho", "p"]].round(3).to_string(index=False))
-print("anomalies, Spearman with the modeled median:")
-print(corr_anom[corr_anom["prediction"] == "median"].dropna(subset=["rho"])[["well", "n_months", "rho", "p"]]
-      .round(3).to_string(index=False))
-print("wells without surface altitude:", sorted(set(wells_monthly_all.columns) - set(WELL_ALTITUDE)))
-print(f"depth vs altitude, largest |difference| ({len(check.dropna(subset=['rho']))} monthly pairs, "
-      f"{len(valid_alt)} wells in the cycles):", {k: float(f"{v:.2e}") for k, v in differences.items()})
+# 7. Summary.
+print(f"{SITE} ({cfg.PARTITION}): predictions {pred.index.min().date()} to {pred.index.max().date()}; "
+      f"{wells['well'].nunique()} wells, {int(wells['outlier'].sum())} outlier visits of {len(wells)}")
+print(f"{FOCUS_WELL}: {len(s)} visits, {out.sum()} outliers:", {f"{d:%Y-%m-%d}": round(v, 1) for d, v in s[out].items()})
+print(f"shared period {s0:%Y-%m-%d} to {s1:%Y-%m-%d}; sigma: harmonic {sigma_h:.2f} cm, monthly median {sigma_m:.2f} cm")
+print(focus_spearman.set_index(["series", "window"]).round({"rho": 3, "p": 3})[["rho", "p", "n"]].to_string())
+done = spearman_wells.dropna(subset=["rho"])
+print(f"all wells: {done['well'].nunique()} of {len(clean_wells)} wells with rho (n >= {MIN_VISITS} visits, non-constant)")
+print(spearman_wells.pivot(index="well", columns="window", values="rho")[list(WINDOWS)].dropna(how="all").round(3)
+      .to_string())
