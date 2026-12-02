@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from functions.data import compute_indices, load_table
+from functions.validation import analyze_anomalies, predict_harmonic
 
 LEAD_SUFFIX = "_lead{k}"
 RAIN_PREFIX = "pr_"                      # rain columns are pr_{w}d
@@ -50,6 +51,57 @@ def feature_table(daily, decisions, band_map):
     bands = daily.drop(columns=[TARGET, "qa_low", "precip_mm"])
     return build_feature_table(bands, daily["precip_mm"], decisions["LEADS"], decisions["WINDOWS"], band_map,
                                decisions["SPECTRAL"])
+
+
+def harmonic_model(series, k, k_sigma):
+    """Harmonic fit of the valid days of a series with gaps (analyze_anomalies of steps 09 / 10: order k cycle, sigma
+    from the order k_sigma fit of |residual|). Returns (model of fit_harmonic, t0 = first valid day); t counts days from t0."""
+    valid = series.dropna()
+    return analyze_anomalies(valid, k=k, k_sigma=k_sigma)["model"], valid.index[0]
+
+
+def harmonic_curve(model, t0, index):
+    """(cycle, sigma) of a harmonic_model at the dates of index, as Series."""
+    cycle, sigma, _ = predict_harmonic(model, (index - t0).days.to_numpy().astype(float))
+    return pd.Series(cycle, index=index), pd.Series(sigma, index=index)
+
+
+def harmonic_anomaly(series, k, k_sigma):
+    """Daily harmonic z-anomaly of a series with gaps: the model is fitted on its valid days (harmonic_model) and
+    evaluated on its whole index. Returns a table over series.index with cycle, sigma and z = (series - cycle) / sigma
+    (NaN where the series is NaN). The cycle does not depend on the origin of t."""
+    model, t0 = harmonic_model(series, k, k_sigma)
+    cycle, sigma = harmonic_curve(model, t0, series.index)
+    return pd.DataFrame({"cycle": cycle, "sigma": sigma, "z": (series - cycle) / sigma})
+
+
+def anomaly_inputs(table, columns, k, k_sigma):
+    """Copy of the feature table with each of columns replaced by its daily z-anomaly over the whole series (NaN days
+    stay NaN); the other columns (sin_doy, cos_doy) are untouched."""
+    out = table.copy()
+    for column in columns:
+        out[column] = harmonic_anomaly(table[column], k, k_sigma)["z"]
+    return out
+
+
+def anomaly_target(y, k, k_sigma):
+    """Anomaly of the water level y (cm) fitted on all its valid days: returns (z, cycle_cm, sigma_cm) over y.index."""
+    fit = harmonic_anomaly(y, k, k_sigma)
+    return fit["z"].rename(y.name), fit["cycle"].rename("cycle_cm"), fit["sigma"].rename("sigma_cm")
+
+
+def depth_from_anomaly(z, cycle_cm, sigma_cm, limits=(None, None)):
+    """Depth (cm) back from the anomaly: cycle_cm + z * sigma_cm, clipped to limits (None = no clip on that side).
+    z is a Series or a DataFrame (one column per model); it is aligned by date with cycle_cm and sigma_cm."""
+    sigma, cycle = sigma_cm.reindex(z.index), cycle_cm.reindex(z.index)
+    depth = z.mul(sigma, axis=0).add(cycle, axis=0) if isinstance(z, pd.DataFrame) else cycle + z * sigma
+    return depth.clip(*limits)
+
+
+def load_target_cycle(path):
+    """Daily (cycle_cm, sigma_cm) of the target anomaly saved by step 03 (iterations with an anomaly target)."""
+    table = load_table(path)
+    return table["cycle_cm"], table["sigma_cm"]
 
 
 def season_of(index):

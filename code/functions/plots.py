@@ -383,10 +383,10 @@ def _model_colors(models):
     return {model: f"C{i}" for i, model in enumerate(models)}
 
 
-def oof_predictions_plot(preds, title):
+def oof_predictions_plot(preds, title, ylabel="depth (cm)"):
     """Observed depth and the predictions of each model, one panel per model (deeper down).
 
-    preds has the column observed and one column per model."""
+    preds has the column observed and one column per model; ylabel is "depth anomaly z" for an anomaly target."""
     models = [c for c in preds if c != "observed"]
     colors = _model_colors(models)
     fig = Figure(figsize=(11, 2.4 * len(models)), layout="constrained")
@@ -394,19 +394,19 @@ def oof_predictions_plot(preds, title):
     for ax, model in zip(axes, models):
         ax.plot(preds["observed"], c="k", lw=1, label="observed")
         ax.plot(preds[model], c=colors[model], lw=1, label=model)
-        _depth_axis(ax, "depth (cm)")
+        _depth_axis(ax, ylabel)
         ax.legend(loc="lower right")
     fig.suptitle(title)
     return fig
 
 
-def splits_plot(blocks, y, title):
+def splits_plot(blocks, y, title, ylabel="depth (cm)"):
     """The observed depth (top) and, one row per hv_blocks fold, its training days, gaps and validation block."""
     day = pd.Timedelta(days=1)
     fig = Figure(figsize=(11, 2.5 + 0.3 * len(blocks)), layout="constrained")
     ax_y, ax = fig.subplots(2, 1, sharex=True, height_ratios=[1, max(1.5, 0.12 * len(blocks))])
     ax_y.plot(y, c="k", lw=0.8)
-    _depth_axis(ax_y, "depth (cm)")
+    _depth_axis(ax_y, ylabel)
     first, last = y.index.min(), y.index.max() + day
     for k, b in blocks.iterrows():
         start, end = b["test_start"], b["test_end"] + day
@@ -423,7 +423,7 @@ def splits_plot(blocks, y, title):
     return fig
 
 
-def by_fold_boxplot(by_fold, baseline, title):
+def by_fold_boxplot(by_fold, baseline, title, unit="cm"):
     """Spread across folds of every metric (one panel each), one box per model with the folds drawn as points; the
     baseline is left out of the skill panel (its skill is 0 by definition)."""
     models = list(by_fold.index.get_level_values("model").unique())
@@ -437,13 +437,13 @@ def by_fold_boxplot(by_fold, baseline, title):
             ax.scatter(np.full(len(v), i), v, s=12, c=colors[model], zorder=3)
         if metric in METRIC_REFERENCE:
             ax.axhline(METRIC_REFERENCE[metric], c="k", lw=0.8, ls="--")
-        ax.set_ylabel(METRIC_LABELS[metric])
+        ax.set_ylabel(METRIC_LABELS[metric].replace("(cm)", f"({unit})"))
         ax.tick_params(axis="x", rotation=35)
     fig.suptitle(title)
     return fig
 
 
-def season_metrics_plot(table, baseline, title):
+def season_metrics_plot(table, baseline, title, unit="cm"):
     """Dot plot of every metric (one panel each) by group (all, then the seasons), one point per model.
 
     table is the output of metrics_table (columns model, group and the metrics); the baseline is left out of the skill panel."""
@@ -465,7 +465,7 @@ def season_metrics_plot(table, baseline, title):
             ax.axvline(i + 0.5, c="0.85", lw=0.6)
         ax.set_xticks(x, groups)
         ax.set_xlim(-0.5, len(groups) - 0.5)
-        ax.set_ylabel(METRIC_LABELS[metric])
+        ax.set_ylabel(METRIC_LABELS[metric].replace("(cm)", f"({unit})"))
         ax.grid(axis="y", lw=0.4, alpha=0.4)
     fig.legend(handles=[Line2D([], [], marker="o", ls="", color=colors[m], mec="white", ms=7, label=m) for m in models],
                ncols=len(models), loc="outside lower center")
@@ -473,7 +473,7 @@ def season_metrics_plot(table, baseline, title):
     return fig
 
 
-def bootstrap_ci_plot(boot, baseline, title):
+def bootstrap_ci_plot(boot, baseline, title, unit="cm"):
     """Pooled RMSE, ME and skill of each model with its bootstrap interval (boot indexed by model)."""
     order = boot.sort_values("skill", ascending=False).index.tolist()
     colors = _model_colors(boot.index)
@@ -488,7 +488,7 @@ def bootstrap_ci_plot(boot, baseline, title):
                         fmt="o", ms=7, lw=1.5, color=colors[model], mec="white", mew=1)
         if value in METRIC_REFERENCE:
             ax.axvline(METRIC_REFERENCE[value], c="k", lw=0.8)
-        ax.set_xlabel(METRIC_LABELS[value])
+        ax.set_xlabel(METRIC_LABELS[value].replace("(cm)", f"({unit})"))
         ax.grid(axis="x", lw=0.4, alpha=0.4)
     axes[0].set_yticks(range(len(order)), order)
     axes[0].invert_yaxis()
@@ -496,7 +496,7 @@ def bootstrap_ci_plot(boot, baseline, title):
     return fig
 
 
-def taylor_plot(metrics, sd_obs, title):
+def taylor_plot(metrics, sd_obs, title, unit="cm"):
     """Taylor diagram: each model at the radius alpha (standard deviation of the predictions over that of the
     observations) and the angle arccos(r); the star is the observations. The dotted circles around the star are the
     centered RMSE, labeled in cm (sd_obs is the standard deviation of the observations).
@@ -544,14 +544,14 @@ def taylor_plot(metrics, sd_obs, title):
     fig.legend(handles=[Line2D([], [], marker="o", ls="", color=colors[m], mec="white", ms=9, label=m) for m in models]
                + [Line2D([], [], marker="*", ls="", color="k", ms=13, label="observed"),
                   Line2D([], [], ls="--", color="k", lw=0.8, label="σpred = σobs"),
-                  Line2D([], [], ls=":", color="0.55", label="centered RMSE (cm)")],
+                  Line2D([], [], ls=":", color="0.55", label=f"centered RMSE ({unit})")],
                ncols=3, loc="outside lower center")
     fig.suptitle(title)
     return fig
 
 
-def shap_importance_plot(table, title):
-    """Mean |SHAP| (cm) of each unit, one panel per model (columns of table), units sorted within each panel."""
+def shap_importance_plot(table, title, unit="cm"):
+    """Mean |SHAP| (unit of the target, cm) of each unit, one panel per model (columns of table), units sorted within each panel."""
     fig = Figure(figsize=(3.6 * table.shape[1], 0.32 * len(table) + 1.6), layout="constrained")
     axes = fig.subplots(1, table.shape[1], squeeze=False)[0]
     colors = _model_colors(["climatology", *table.columns])
@@ -559,14 +559,14 @@ def shap_importance_plot(table, title):
         values = table[model].sort_values()
         ax.barh(range(len(values)), values, color=colors[model])
         ax.set_yticks(range(len(values)), values.index)
-        ax.set_xlabel("mean |SHAP| (cm)")
+        ax.set_xlabel(f"mean |SHAP| ({unit})")
         ax.set_title(model)
         ax.grid(axis="x", lw=0.4, alpha=0.4)
     fig.suptitle(title)
     return fig
 
 
-def shap_beeswarm_plot(shap_units, values, title):
+def shap_beeswarm_plot(shap_units, values, title, unit="cm"):
     """One row per unit (most important on top): the out-of-fold SHAP of each day (positive = deeper), colored by
     the value of the unit on that day (rank within the unit, low = blue, high = red)."""
     order = shap_units.abs().mean().sort_values().index
@@ -580,13 +580,13 @@ def shap_beeswarm_plot(shap_units, values, title):
                             vmin=0, vmax=1, lw=0)
     ax.axvline(0, c="k", lw=0.6)
     ax.set_yticks(range(len(order)), order)
-    ax.set_xlabel("SHAP (cm; positive = predicted deeper)")
+    ax.set_xlabel(f"SHAP ({unit}; positive = predicted deeper)")
     fig.colorbar(points, ax=ax, label="value of the unit (percentile)", ticks=[0, 1], shrink=0.6).ax.set_yticklabels(["low", "high"])
     fig.suptitle(title)
     return fig
 
 
-def elimination_path_plot(path, proposed_step, title):
+def elimination_path_plot(path, proposed_step, title, unit="cm"):
     """Backward elimination: difference of the pooled out-of-fold RMSE with the full set against the number of units
     left, with its bootstrap interval; each step is labeled with the unit removed, the steps whose difference is
     significant are red; the step with the lowest ΔRMSE and the proposed step are marked with their value."""
@@ -602,7 +602,7 @@ def elimination_path_plot(path, proposed_step, title):
     for step, color, name in ((lowest, "tab:purple", "lowest"), (proposed_step, "tab:green", "proposed")):
         row = path.loc[step]
         ax.axvline(row["n_units"], c=color, ls="--", lw=1)
-        ax.annotate(f"{name}: ΔRMSE = {row[value]:.2f} cm\n[{row[f'{value}_lo']:.2f}, {row[f'{value}_hi']:.2f}], "
+        ax.annotate(f"{name}: ΔRMSE = {row[value]:.2f} {unit}\n[{row[f'{value}_lo']:.2f}, {row[f'{value}_hi']:.2f}], "
                     f"{row['n_units']} units", (row["n_units"], row[value]), xytext=(8, -14), textcoords="offset points",
                     ha="left", va="top", fontsize=8.5, color=color,
                     bbox={"fc": "white", "ec": color, "lw": 0.6, "pad": 2, "alpha": 0.9})
@@ -613,7 +613,7 @@ def elimination_path_plot(path, proposed_step, title):
                         textcoords="offset points", rotation=90, ha="center", va="bottom", fontsize=8)
     low, high = path[f"{value}_lo"].min(), path[f"{value}_hi"].max()
     ax.set_ylim(low - 0.2 * (high - low), high + 0.3 * (high - low))
-    ax.set_ylabel("ΔRMSE vs all units (cm; negative = better)")
+    ax.set_ylabel(f"ΔRMSE vs all units ({unit}; negative = better)")
     ax.set_xlabel("units left")
     ax.set_xticks(x)
     ax.invert_xaxis()
@@ -626,7 +626,7 @@ def elimination_path_plot(path, proposed_step, title):
     return fig
 
 
-def readd_plot(readd, title):
+def readd_plot(readd, title, unit="cm"):
     """ΔRMSE (with bootstrap interval) of adding back each removed unit to the proposed set; negative = better."""
     readd = readd.sort_values("d_rmse")
     fig = Figure(figsize=(7, 0.35 * len(readd) + 1.6), layout="constrained")
@@ -638,7 +638,7 @@ def readd_plot(readd, title):
     ax.scatter(readd["d_rmse"], y, c=colors, s=30, zorder=3)
     ax.axvline(0, c="k", lw=0.8)
     ax.set_yticks(y, readd.index)
-    ax.set_xlabel("ΔRMSE vs proposed set (cm; negative = better)")
+    ax.set_xlabel(f"ΔRMSE vs proposed set ({unit}; negative = better)")
     ax.grid(axis="x", lw=0.4, alpha=0.4)
     fig.suptitle(title)
     return fig
@@ -1728,4 +1728,52 @@ def scatter_grid_figure(cells, r2, qs, ks, excluded_months, title):
     fig.suptitle(title, fontsize=16)
     fig.supxlabel(f"n = {n_typical[0]} (all) and {n_typical[1]} (no Jan–Mar) in every panel. OLS R² of z(t) on SPI-q(t−k), with intercept; "
                   "(+)/(−) = sign of the slope.\nOpen points = level months in Jan–Mar, filled points = other months. SPI clipped to ±3.", fontsize=11, color="0.3")
+    return fig
+
+
+def anomaly_fit_cycles_plot(curves, variables, title):
+    """Harmonic cycle (top) and seasonal sigma (bottom) of some variables over the period shared with the well, fitted
+    on the whole record (a) and only on the shared period (b); curves is the second output of period_comparison."""
+    fig = Figure(figsize=(3.4 * len(variables), 5.5), layout="constrained")
+    axes = fig.subplots(2, len(variables), sharex=True, squeeze=False)
+    for j, variable in enumerate(variables):
+        for i, (part, label) in enumerate((("cycle", "cycle"), ("sigma", "seasonal sigma"))):
+            ax = axes[i, j]
+            ax.plot(curves[variable]["a"][part], c="tab:blue", lw=1.2, label="a: whole record")
+            ax.plot(curves[variable]["b"][part], c="tab:orange", lw=1.2, ls="--", label="b: shared period")
+            ax.grid(lw=0.4, alpha=0.4)
+            if j == 0:
+                ax.set_ylabel(label)
+        axes[0, j].set_title(variable)
+        axes[1, j].tick_params(axis="x", rotation=45)
+    axes[0, 0].legend(fontsize=8)
+    fig.suptitle(title)
+    return fig
+
+
+def anomaly_fit_summary_plot(table, title):
+    """Differences between the fit on the whole record (a) and on the period shared with the well (b), one bar per
+    variable: RMSE of the cycles (units of sd), correlation of the z series, shift of the first harmonic (days) and
+    Spearman of both z with the z of the well."""
+    names = list(table.index)
+    y = np.arange(len(names))
+    fig = Figure(figsize=(14, 0.38 * len(names) + 2), layout="constrained")
+    axes = fig.subplots(1, 4, sharey=True)
+    panels = (("rmse_cycle_sd", "RMSE of the cycles / sd"), ("corr_z", "correlation of z (a vs b)"),
+              ("peak_diff_days", "peak of the 1st harmonic, b - a (days)"))
+    for ax, (column, label) in zip(axes[:3], panels):
+        ax.barh(y, table[column], color="tab:gray")
+        ax.set_xlabel(label)
+        ax.grid(axis="x", lw=0.4, alpha=0.4)
+    axes[1].set_xlim(min(0.8, table["corr_z"].min() - 0.02), 1.0)
+    ax = axes[3]
+    ax.barh(y - 0.2, table["spearman_a"], height=0.4, color="tab:blue", label="z fitted on a (whole record)")
+    ax.barh(y + 0.2, table["spearman_b"], height=0.4, color="tab:orange", label="z fitted on b (shared period)")
+    ax.axvline(0, c="k", lw=0.8)
+    ax.set_xlabel("Spearman of z with the z of the well")
+    ax.grid(axis="x", lw=0.4, alpha=0.4)
+    fig.legend(*ax.get_legend_handles_labels(), ncols=2, loc="outside lower center")
+    axes[0].set_yticks(y, names)
+    axes[0].invert_yaxis()
+    fig.suptitle(title)
     return fig

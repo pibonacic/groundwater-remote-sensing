@@ -1,4 +1,5 @@
 """Project parameters and decisions. Scripts import this module and never modify it."""
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent   # project root; code/ lives inside it
@@ -14,6 +15,23 @@ OUTPUTS_DIR = ROOT / "outputs"
 # Outputs and processed tables of each scheme go to their own paths (out_dir, processed_path).
 PARTITION = "hold_1y"      # "dev_2y" or "hold_1y"
 PARTITIONS = {"dev_2y": {"dev_years": 2}, "hold_1y": {"holdout_days": 365}}
+# Model iteration (2026-11-29): "raw" is the pipeline as it was (raw spectral inputs, raw depth target, paths unchanged).
+# The others are only run on hold_1y: inputs "anomaly" = every spectral column replaced by its daily harmonic z-anomaly
+# (functions/features.py, fitted on the whole satellite record from 2012), target "anomaly" = the depth replaced by its
+# harmonic z-anomaly (fitted on all valid piezometer days; the column stays named gw_cm). Outputs go to
+# outputs/<site>/<folder>/<PARTITION>/<step>/ (folder = "raw_target_raw_inputs" for "raw", else the ITERATION), processed
+# tables to <kind>_<site>_<ITERATION>_<PARTITION>.csv (the raw ones keep no tag).
+# GW_ITERATION overrides ITERATION and GW_SITE the SITE of scripts 03-06 (batch runs; the defaults do not change).
+ITERATION = os.environ.get("GW_ITERATION", "raw")
+RUN = os.environ.get("GW_RUN") or None   # name of a set of FINAL_COLUMNS of RUNS (optimized-variable run); None = decisions unchanged
+ITERATIONS = {"raw": {"target": "raw", "inputs": "raw"},
+              "raw_target_anom_inputs": {"target": "raw", "inputs": "anomaly"},
+              "anom_target_anom_inputs": {"target": "anomaly", "inputs": "anomaly"}}
+# Harmonic anomaly of the iterations (same K, k_sigma for the target and the inputs of a site; see 02b_anomaly_fit.py):
+# harmonic OLS of order K, seasonal sigma = sqrt(pi / 2) * harmonic fit (k_sigma) of |residual|, floor 0.1 of the global sd.
+ANOMALY = {"sdh1": {"K": 3, "k_sigma": 3},
+           "sdh2": {"K": 2, "k_sigma": 3}}   # 2026-11-29: sdh2 k_sigma 3 (02b_anomaly_fit: lower BIC of |resid|, lower CV of the monthly sd of z;
+                                     # max |sd - 1| 0.389 vs 0.381 for 2 is a tie); sdh1 would also choose 3
 MIN_PAIRS = 30              # minimum overlapping days to compute a correlation
 CCF_KS = range(-30, 31)     # k > 0: spectral value k days AFTER the water level
 ANOMALY_HARMONICS_K = 2     # 02: anomaly = series minus its harmonic fit of order K (constant + sin/cos of k*theta, k = 1..K,
@@ -162,18 +180,47 @@ DECISIONS = {
 }
 # All vars: "ndvi", "ndmi", "ndsaii", "str1", "dvi", "mlswi26", "savi", "mi", "ndsinw", "nli", "bai_burn", "snirvswir", "I1", "I2", "I3", "sin_doy", "cos_doy"
 
+# 2026-11-30: optimized-variable runs (GW_RUN, hold_1y only): (site, iteration) -> {run: FINAL_COLUMNS}; sets taken from the
+# n_units rows of outputs/<site>/<iteration>/hold_1y/06_features/elimination_path_hybrid_<model>.csv (user's choice).
+# With RUN set, 05 and 07 write to 05_models_<RUN> and 07_holdout_<RUN> (the "raw" iteration is folder raw_target_raw_inputs).
+RUNS = {
+    ("sdh1", "raw"): {"10_vars_hy_joint": ["str1", "mlswi26", "nli", "bai_burn", "snirvswir", "I1", "I2", "I3", "sin_doy", "cos_doy"]},
+    ("sdh1", "raw_target_anom_inputs"): {
+        "7_vars_hy_joint": ["str1", "mlswi26", "bai_burn", "snirvswir", "I1", "sin_doy", "cos_doy"],
+        "4_vars_hy_staged": ["savi", "nli", "sin_doy", "cos_doy"]},
+    ("sdh2", "raw_target_anom_inputs"): {"3_vars_hy_joint_staged": ["ndmi", "str1", "sin_doy"]},
+}
+
 PARTITION_OVERRIDES = ("FINAL_COLUMNS", "MODEL", "MODEL_PARAMS")
 
 
+def site_override(default):
+    """Site of a script: the environment variable GW_SITE if set (batch runs), else the default written in the script."""
+    return os.environ.get("GW_SITE", default)
+
+
+def target_is_anomaly():
+    """True when the target of the current ITERATION is the harmonic z-anomaly of the depth."""
+    return ITERATIONS[ITERATION]["target"] == "anomaly"
+
+
 def decisions(site):
-    """Decisions of a site for the current PARTITION: the site base with the overrides of BY_PARTITION[PARTITION]."""
+    """Decisions of a site for the current PARTITION: the site base with the overrides of BY_PARTITION[PARTITION].
+    The iterations other than "raw" use the base FINAL_COLUMNS (all 17), without the BY_PARTITION override."""
     base = {k: v for k, v in DECISIONS[site].items() if k != "BY_PARTITION"}
-    return base | DECISIONS[site].get("BY_PARTITION", {}).get(PARTITION, {})
+    result = base if ITERATION != "raw" else base | DECISIONS[site].get("BY_PARTITION", {}).get(PARTITION, {})
+    if RUN is None:
+        return result
+    assert RUN in RUNS.get((site, ITERATION), {}), f"no run {RUN} for ({site}, {ITERATION})"
+    return result | {"FINAL_COLUMNS": RUNS[(site, ITERATION)][RUN]}
 
 
 def out_dir(site, step):
-    """Output folder of a step for the current PARTITION (created if missing)."""
-    path = OUTPUTS_DIR / site / PARTITION / step
+    """Output folder of a step for the current PARTITION and ITERATION (created if missing)."""
+    folder = "raw_target_raw_inputs" if ITERATION == "raw" else ITERATION
+    if RUN is not None and step in ("05_models", "07_holdout"):
+        step = f"{step}_{RUN}"
+    path = OUTPUTS_DIR / site / folder / PARTITION / step
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -181,11 +228,21 @@ def out_dir(site, step):
 def processed_path(kind, site):
     """Development ("development") or holdout ("holdout") table of a site for the current PARTITION."""
     assert kind in ("development", "holdout"), f"kind must be development or holdout, got {kind}"
-    return PROCESSED_DIR / f"{kind}_{site}_{PARTITION}.csv"
+    tag = "" if ITERATION == "raw" else f"_{ITERATION}"
+    return PROCESSED_DIR / f"{kind}_{site}{tag}_{PARTITION}.csv"
+
+
+def target_cycle_path(site):
+    """Daily cycle_cm and sigma_cm of the target anomaly (iterations with an anomaly target)."""
+    return PROCESSED_DIR / f"target_cycle_{site}_{ITERATION}_{PARTITION}.csv"
 
 
 def check_config():
+    assert ITERATION in ITERATIONS, f"ITERATION must be one of {list(ITERATIONS)}, got {ITERATION}"
+    assert ITERATION == "raw" or PARTITION == "hold_1y", "the iterations other than raw are only run on hold_1y"
     assert PARTITION in PARTITIONS, f"PARTITION must be one of {list(PARTITIONS)}, got {PARTITION}"
+    assert RUN is None or (PARTITION == "hold_1y" and any(RUN in runs for (_, it), runs in RUNS.items() if it == ITERATION)), \
+        f"RUN {RUN} needs PARTITION hold_1y and a RUNS entry for the iteration {ITERATION}"
     for name, scheme in PARTITIONS.items():
         keys = set(scheme) & {"dev_years", "holdout_days"}
         assert len(keys) == 1 and len(scheme) == 1, f"PARTITIONS[{name}] needs exactly one of dev_years / holdout_days"

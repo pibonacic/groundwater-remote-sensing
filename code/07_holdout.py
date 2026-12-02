@@ -10,9 +10,11 @@ from functions.models import MODEL_SPECS, SeasonalClimatology, build_pipeline
 from functions.plots import bootstrap_ci_plot, oof_predictions_plot, season_metrics_plot
 from functions.evaluation import block_bootstrap, metrics_table
 
-SITE = "sdh1"
+SITE = cfg.site_override("sdh1")
 BASELINE = "climatology"
+tag = SITE if cfg.ITERATION == "raw" and cfg.RUN is None else f"{SITE} [{cfg.ITERATION}" + (f" {cfg.RUN}]" if cfg.RUN else "]")   # prefix of figure titles
 
+assert not cfg.target_is_anomaly(), "07 has no z -> cm reconstruction: not for an anomaly target"
 decisions = cfg.decisions(SITE)
 out_dir = cfg.out_dir(SITE, "07_holdout")
 
@@ -45,11 +47,11 @@ save_table(boot, out_dir / "holdout_bootstrap_metrics.csv")
 save_table(observed, out_dir / "predictions.csv")
 save_table(pd.DataFrame([{"model": name, "param": key.removeprefix("model__regressor__"), "value": value}
                          for name, p in params.items() for key, value in p.items()]).set_index("model"), out_dir / "params.csv")
-oof_predictions_plot(observed, f"{SITE}: holdout predictions (trained on the development period)").savefig(
+oof_predictions_plot(observed, f"{tag}: holdout predictions (trained on the development period)").savefig(
     out_dir / "predictions.png", dpi=150)
-season_metrics_plot(metrics, BASELINE, f"{SITE}: holdout metrics by season").savefig(
+season_metrics_plot(metrics, BASELINE, f"{tag}: holdout metrics by season").savefig(
     out_dir / "holdout_metrics_by_season.png", dpi=150)
-bootstrap_ci_plot(boot, BASELINE, f"{SITE}: holdout (block bootstrap, {cfg.BOOTSTRAP_BLOCK_DAYS_HOLDOUT}-day blocks, "
+bootstrap_ci_plot(boot, BASELINE, f"{tag}: holdout (block bootstrap, {cfg.BOOTSTRAP_BLOCK_DAYS_HOLDOUT}-day blocks, "
                   f"{cfg.BOOTSTRAP_LEVEL:.0%} interval)").savefig(out_dir / "holdout_bootstrap_metrics.png", dpi=150)
 
 # 7. Summary.

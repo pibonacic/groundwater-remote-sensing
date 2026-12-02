@@ -2,6 +2,7 @@
 import ast
 import time
 
+import numpy as np
 import pandas as pd
 
 import config as cfg
@@ -12,7 +13,7 @@ from functions.models import MODEL_SPECS, build_pipeline
 from functions.plots import elimination_path_plot, readd_plot, shap_beeswarm_plot, shap_importance_plot
 from functions.evaluation import hv_block_splits, rmse_diff_bootstrap
 
-SITE = "sdh1"
+SITE = cfg.site_override("sdh1")   # GW_SITE overrides it (batch runs)
 hv_v, hv_h = cfg.SITES[SITE]["hv_v"], cfg.SITES[SITE]["hv_h"]   # hv_blocks folds of this site
 MODELS = ["hybrid_joint", "hybrid_staged"]   # models of the backward elimination (retraining is the costly part)
 
@@ -25,7 +26,10 @@ start = time.time()
 X, y = load_development(cfg.processed_path("development", SITE))
 splits = hv_block_splits(X.index, hv_v, hv_h)
 tuning = pd.read_csv(cfg.out_dir(SITE, "05_models") / "tuning.csv")
-limits = cfg.SITES[SITE]["physical_range_cm"]
+anomaly_target = cfg.target_is_anomaly()   # target = z-anomaly of the depth: no clip, RMSE and SHAP in z
+unit = "z" if anomaly_target else "cm"
+tag = SITE if cfg.ITERATION == "raw" else f"{SITE} [{cfg.ITERATION}]"   # prefix of figure titles
+limits = (-np.inf, np.inf) if anomaly_target else cfg.SITES[SITE]["physical_range_cm"]
 units = feature_units(decisions["FINAL_COLUMNS"])
 pipes = {name: build_pipeline(name, cfg, decisions["FINAL_COLUMNS"], limits=limits, seed=cfg.SEED,
                               params=ast.literal_eval(tuning[(tuning["model"] == name) & tuning["chosen"]]["params"].iloc[0]))
@@ -43,11 +47,12 @@ importance = pd.DataFrame(importance).sort_values(MODELS[0], ascending=False)
 
 # 3. Save the SHAP tables and figures.
 save_table(importance.rename_axis("unit"), out_dir / "shap_importance.csv")
-shap_importance_plot(importance, f"{SITE}: out-of-fold SHAP importance (hv_blocks)").savefig(out_dir / "shap_importance.png", dpi=150)
+shap_importance_plot(importance, f"{tag}: out-of-fold SHAP importance (hv_blocks)", unit).savefig(out_dir / "shap_importance.png", dpi=150)
 for name, s in shap_units.items():
-    shap_beeswarm_plot(s, unit_values, f"{SITE}: {name}, out-of-fold SHAP").savefig(out_dir / f"shap_beeswarm_{name}.png", dpi=150)
+    shap_beeswarm_plot(s, unit_values, f"{tag}: {name}, out-of-fold SHAP", unit).savefig(out_dir / f"shap_beeswarm_{name}.png", dpi=150)
+print(f"{SITE}: iteration {cfg.ITERATION}, target in {unit}")
 print(f"{SITE}: {len(units)} units, {len(splits)} hv_blocks folds")
-print("mean |SHAP| (cm):\n", importance.round(2).to_string())
+print(f"mean |SHAP| ({unit}):\n", importance.round(2).to_string())
 boot = dict(block_days=cfg.BOOTSTRAP_BLOCK_DAYS, n_boot=cfg.N_BOOTSTRAP, level=cfg.BOOTSTRAP_LEVEL, seed=cfg.SEED)
 
 for MODEL in MODELS:
@@ -77,10 +82,10 @@ for MODEL in MODELS:
     # 7. Save the tables and the figures of MODEL.
     save_table(path, out_dir / f"elimination_path_{MODEL}.csv")
     save_table(readd.rename_axis("added"), out_dir / f"readd_{MODEL}.csv")
-    elimination_path_plot(path, proposed_step, f"{SITE}: {MODEL}, backward elimination (block bootstrap "
-                          f"{cfg.BOOTSTRAP_BLOCK_DAYS} days, {cfg.BOOTSTRAP_LEVEL:.0%})").savefig(
+    elimination_path_plot(path, proposed_step, f"{tag}: {MODEL}, backward elimination (block bootstrap "
+                          f"{cfg.BOOTSTRAP_BLOCK_DAYS} days, {cfg.BOOTSTRAP_LEVEL:.0%})", unit).savefig(
         out_dir / f"elimination_path_{MODEL}.png", dpi=150)
-    readd_plot(readd, f"{SITE}: {MODEL}, adding back to the proposed set").savefig(out_dir / f"readd_{MODEL}.png", dpi=150)
+    readd_plot(readd, f"{tag}: {MODEL}, adding back to the proposed set", unit).savefig(out_dir / f"readd_{MODEL}.png", dpi=150)
 
     # 8. Summary. Then edit FINAL_COLUMNS in config.py with date and reason and run 05 and 08 again.
     print(f"\n=== elimination for {MODEL} ({time.time() - start:.0f} s since start)")
