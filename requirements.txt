@@ -2,6 +2,7 @@ numpy
 pandas
 scipy
 matplotlib
+seaborn
 scikit-learn
 catboost
 shap

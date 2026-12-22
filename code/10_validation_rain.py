@@ -6,20 +6,23 @@ q = 2, 3, 4) raises the standardized level z (monthly mean of the daily anomaly 
 Flow: C1 SPI of the monthly rain, C2 monthly z of the level (both shared); observed level O1-O7 (the 9 cells q x k in two
 scenarios, Gao et al. 2024 p-values, family test with AR(1) and random-phase surrogates, slopes of SPI-3(t-6) vs z); modeled
 level M1-M5b (the single cell SPI-3, k = 6 with surrogates and slopes, and the family of 9 cells). The two scenarios are all
-months and without Jan-Mar (the month t of the level)."""
+months and without Jan-Mar (the month t of the level).
+Daily extension (D1-D4): SPI-15d with a gamma per day of year and its lag-0 correlations with the daily z of the level (all
+days, and only the days of Jan-Mar), with the slopes and figures of both levels."""
 import numpy as np
 import pandas as pd
 
 import config as cfg
 from functions.data import load_piezometer, load_table, normalize_piezometer, save_table
-from functions.plots import (correlation_matrix_figure, daily_series_figure, level_anomaly_figure, monthly_series_figure,
-                             precip_accumulation_plot, rain_level_figure, scatter_grid_figure, series_cross_correlation_figure,
+from functions.plots import (correlation_matrix_figure, daily_lag0_correlation_figure, daily_series_figure, level_anomaly_figure,
+                             monthly_series_figure, precip_accumulation_plot, rain_level_figure, scatter_grid_figure,
+                             series_correlation_daily_figure, series_cross_correlation_figure, series_daily_figure,
                              single_cell_surrogate_figure, slope_scatter_figure, spi_lag0_figure, surrogate_process_figure)
 from functions.validation import (GENERATORS, SCENARIOS, accumulate_daily, analyze_anomalies, cell_correlation, cell_rows,
                                   cell_surrogate_rows, cell_surrogate_test, contiguous_window, correlation_rows, correlations,
-                                  family_rows, family_test, lag0_correlations, lagged_grid, load_precip, monthly_rain,
-                                  scatter_pairs, scatter_r2, scatter_r2_rows, scenario_masks, slope_amplitude, slope_rows,
-                                  spi_table)
+                                  daily_lag0_correlations, daily_lag0_rows, daily_scenario_masks, family_rows, family_test,
+                                  lag0_correlations, lagged_grid, load_precip, monthly_rain, scatter_pairs, scatter_r2,
+                                  scatter_r2_rows, scenario_masks, slope_amplitude, slope_rows, spi_doy, spi_table)
 
 SITE = "sdh1"
 PRECIP_PATH = cfg.RAW_DIR / "precipitation" / "SDH_CHIRPS_2002-2026.csv"   # CHIRPS daily rain 2002-2026 (basin)
@@ -37,6 +40,8 @@ SPI_REFERENCE_YEARS = (2002, 2025)      # gamma fit of every calendar month on t
 SPI_ZERO_MM = 0.1                       # accumulations up to this count as zero (mass at zero)
 SPI_CLIP = 3                            # SPI limited to +-SPI_CLIP
 SPI_MIN_NONZERO = 10                    # fewer non-zero values: that month has no fit and no SPI
+SPI_DAILY_HALF_WINDOW = 7               # SPI-15d: the gamma of each day of year uses the 15-day sums within +-this many days of it
+DAILY_FOCUS_MONTHS = (1, 2, 3)          # months of the daily scenario "Jan-Mar only"
 LEVEL_HARMONICS_K = 3                   # harmonics of the seasonal mean curve of the level
 SIGMA_HARMONICS_K = 3                   # harmonics of the seasonal scale (sigma) of the level
 PERIOD_DAYS = 365.25                    # period of the harmonics
@@ -55,6 +60,7 @@ grid = f"k{LAGS_K[0]}-{LAGS_K[-1]}_all_vs_no_jan-mar"
 site_name = SITE.upper()
 GENERATOR_KEY = dict(zip(GENERATORS, ("ar1", "phase")))
 SCENARIO_KEY = dict(zip(SCENARIOS, ("all", "no_jan_mar")))
+daily_cell = "spi15d_k0"                  # name of the daily SPI-15d (lag 0) in file names
 
 
 def save_npz(path, prefix, results, field, cor):
@@ -250,6 +256,45 @@ slope_scatter_figure(slopes_mod, HYPOTHESIS_Q, HYPOTHESIS_K, EXCLUDED_MONTHS, sm
 scatter_grid_figure(cells, r2, SCATTER_Q, SCATTER_K, EXCLUDED_MONTHS, f"Modeled level: z(t) vs SPI-q(t−k) ({years})").savefig(
     fig_mod / f"scatter_z_vs_spi_q{'-'.join(map(str, SCATTER_Q))}_k{'-'.join(map(str, SCATTER_K))}.png", dpi=150)
 
+# D1. Daily SPI-15d: the 15-day trailing rain (complete windows) of every day is standardized with a gamma per day of year (the
+#     15-day sums of the reference years within +-SPI_DAILY_HALF_WINDOW days, ~360 values; same fit, mass at zero, clip and
+#     minimum of non-zero values as C1; 29 Feb counts as day 365).
+spi15, gamma_doy = spi_doy(accumulated["precip_15d_mm"], SPI_REFERENCE_YEARS, SPI_DAILY_HALF_WINDOW, SPI_ZERO_MM, SPI_CLIP,
+                           SPI_MIN_NONZERO)
+save_table(pd.concat([accumulated["precip_15d_mm"], spi15], axis=1).rename_axis("date").round(4), tables_dir / "spi_15d_daily.csv")
+gamma_doy.round(4).to_csv(tables_dir / "spi_15d_gamma_parameters.csv", index=False)
+for _, row in gamma_doy[gamma_doy["method"] == "no fit"].iterrows():
+    print(f"warning: SPI-15d, day of year {int(row['doy'])} has no fit (fewer than {SPI_MIN_NONZERO} non-zero values)")
+
+# D2-D3. Lag-0 correlations of the daily SPI-15d with the daily z of the level (the z of harmonic_anomalies.csv), observed and
+#        modeled, in two scenarios (all days; only Jan-Mar): n, Spearman rho, Pearson r and one-sided Gao p (delta with M = n // 4
+#        and the ACF of the whole complete daily series). Slopes (OLS, RMA, leave-one-out, Cook) of z on SPI-15d, same as O7 / M4.
+daily_levels = {"observed": an_obs, "modeled": an_mod}
+daily_cor, daily_slopes = {}, {}
+for level, an in daily_levels.items():
+    daily_cor[level] = daily_lag0_correlations(spi15, an["table"]["z"], DAILY_FOCUS_MONTHS)
+    daily_lag0_rows(daily_cor[level]).round(6).to_csv(tables_dir / level / "spi15d_lag0_correlations.csv", index=False)
+    pairs = pd.concat([spi15.rename("x"), an["table"]["z"].rename("z")], axis=1).dropna()
+    daily_slopes[level] = {}
+    for c, (scenario, keep) in zip(daily_cor[level], daily_scenario_masks(pairs.index, DAILY_FOCUS_MONTHS).items()):
+        e = pairs[keep]
+        daily_slopes[level][scenario] = slope_amplitude(e["x"].to_numpy(), e["z"].to_numpy(), e.index, float(c["nu"]), "%Y-%m-%d")
+    slope_table, slope_loo_table = slope_rows(daily_slopes[level], unit="day")
+    slope_table.round(6).to_csv(tables_dir / level / f"slope_{daily_cell}.csv", index=False)
+    slope_loo_table.round(6).to_csv(tables_dir / level / f"slope_{daily_cell}_loo.csv", index=False)
+
+# D4. Figures of the daily SPI-15d (observed and modeled) and the correlations of both levels.
+daily_cell_name = f"{daily_cell}_all_vs_jan-mar"
+series_correlation_daily_figure(spi15, an_obs["table"]["z"], daily_cor["observed"], DAILY_FOCUS_MONTHS).savefig(
+    fig_obs / f"series_and_correlation_{daily_cell_name}.png", dpi=150)
+slope_scatter_figure(daily_slopes["observed"], None, None, DAILY_FOCUS_MONTHS, small_markers=True, xlabel="SPI-15d(t)", unit="day",
+                     hollow_outside=True, year_ticks=False).savefig(fig_obs / f"slope_scatter_{daily_cell_name}.png", dpi=150)
+series_daily_figure(spi15, an_mod["table"]["z"], daily_cor["modeled"], DAILY_FOCUS_MONTHS).savefig(
+    fig_mod / f"series_{daily_cell}_z_all_vs_jan-mar.png", dpi=150)
+slope_scatter_figure(daily_slopes["modeled"], None, None, DAILY_FOCUS_MONTHS, small_markers=True, xlabel="SPI-15d(t)", unit="day",
+                     hollow_outside=True, title="Modeled level: SPI-15d(t) vs modeled daily z(t)").savefig(fig_mod / f"slope_scatter_{daily_cell_name}.png", dpi=150)
+daily_lag0_correlation_figure(daily_cor).savefig(figures_dir / "spi15d_lag0_correlations.png", dpi=150)
+
 # Summary.
 print(f"\nobserved, cell SPI-{HYPOTHESIS_Q} k={HYPOTHESIS_K}: " + "; ".join(
     f"{s}: r = {c['r'][iq_h, ik_h]:+.3f} (n = {int(c['n'][iq_h, ik_h])}), Gao p = {c['p_gao'][iq_h, ik_h]:.4f}"
@@ -273,3 +318,7 @@ print("modeled OLS slope: " + "; ".join(f"{s}: {p['b_ols']:+.3f}" for s, p in sl
 common = zm_mod.index.intersection(zm_obs.index)   # informative only: modeled vs observed monthly z in the common complete months
 print(f"modeled vs observed monthly z (information only): r = "
       f"{float(np.corrcoef(zm_mod.loc[common], zm_obs.loc[common])[0, 1]):+.3f} over {len(common)} months")
+
+for level, res in daily_cor.items():
+    print(f"{level}, daily SPI-15d lag 0 vs daily z: " + "; ".join(
+        f"{c['scenario']}: rho = {c['spearman']:+.3f}, r = {c['pearson']:+.3f} (n = {c['n']}), Gao p(rho) = {c['p_gao_spearman']:.4f}" for c in res))

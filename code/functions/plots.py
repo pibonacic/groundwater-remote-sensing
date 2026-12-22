@@ -11,8 +11,8 @@ from scipy.cluster.hierarchy import dendrogram
 
 from functions.features import season_of
 from functions.evaluation import METRIC_LABELS, METRIC_REFERENCE, METRICS
-from functions.validation import (GENERATORS, SCENARIOS, corr_grid, month_position, predict_harmonic, r_critical, slope_sign,
-                                  well_harmonic)
+from functions.validation import (GENERATORS, SCENARIOS, SCENARIOS_DAILY, corr_grid, month_position, predict_harmonic, r_critical,
+                                  slope_sign, well_harmonic)
 
 SEASON_COLORS = {"DJF": "tab:blue", "MAM": "tab:orange", "JJA": "tab:gray", "SON": "tab:green"}
 DEPTH_LABEL = "depth to water table (cm)"
@@ -1432,9 +1432,13 @@ def surrogate_process_figure(sx, yw, dates, keep, cor_obs, fam, surrogates, scen
     return fig
 
 
-def slope_scatter_figure(slopes, q, k, excluded_months, title=None, small_markers=False):
+def slope_scatter_figure(slopes, q, k, excluded_months, title=None, small_markers=False, xlabel=None, unit="month",
+                         hollow_outside=False, year_ticks=None):
     """Top: z(t) vs SPI-q(t−k) with the OLS and RMA lines per scenario (labels: 3 months with the largest Cook's distance;
-    no band for the OLS interval, the numbers are in the text box). Bottom: OLS and RMA slopes after leaving each month out."""
+    no band for the OLS interval, the numbers are in the text box). Bottom: OLS and RMA slopes after leaving each month out.
+    Daily version: unit="day", xlabel for the x axis and hollow_outside=True (the first scenario marks the days outside
+    excluded_months with open circles, instead of the days inside); year_ticks (default small_markers) = yearly ticks."""
+    year_ticks = small_markers if year_ticks is None else year_ticks
     both = np.concatenate([np.r_[p["x"], p["y"]] for p in slopes.values()])
     lim = (float(both.min()) - 0.3, float(both.max()) + 0.3)
     ms_point, ms_loo = (3.5, 3.0) if small_markers else (6, 6)
@@ -1452,22 +1456,27 @@ def slope_scatter_figure(slopes, q, k, excluded_months, title=None, small_marker
         ax.plot(xs, p["a_rma"] + p["b_rma"] * xs, color=c_rma, lw=2, ls="--", label="RMA")
         ax.plot(xs, xs, color="0.5", lw=1, ls=":", label="1:1")
         excluded = np.isin(dates.month, excluded_months)
-        if j == 0:   # all months: Jan–Mar as open circles
-            ax.plot(x[~excluded], y[~excluded], "o", color="k", ms=ms_point, label="other months", zorder=4)
-            ax.plot(x[excluded], y[excluded], "o", mfc="white", mec="k", mew=1.0 if small_markers else 1.5, ms=ms_point + 1, label="Jan–Mar", zorder=4)
+        if hollow_outside:
+            excluded = ~excluded
+        if j == 0:   # all months: Jan–Mar as open circles (daily: the days outside Jan–Mar)
+            ax.plot(x[~excluded], y[~excluded], "o", color="k", ms=ms_point, label="Jan–Mar" if hollow_outside else f"other {unit}s", zorder=4)
+            ax.plot(x[excluded], y[excluded], "o", mfc="white", mec="k", mew=1.0 if small_markers else 1.5, ms=ms_point + 1,
+                    label=f"other {unit}s" if hollow_outside else "Jan–Mar", zorder=4)
         else:
             ax.plot(x, y, "o", color="k", ms=ms_point, label="data", zorder=4)
         threshold = 4 / p["n"]
-        for i in np.argsort(p["cook"])[::-1][:3]:
+        top3 = np.argsort(p["cook"])[::-1][:3]
+        for i in top3:
+            rank = int((y[top3] < y[i]).sum())   # the lower the point, the lower its label (daily labels are stacked)
             right = x[i] > lim[1] - 1.0
             star = "*" if p["cook"][i] > threshold else ""
-            ax.annotate(f"{dates[i]:%Y-%m} (D = {_fmt(p['cook'][i], 2)}){star}", (x[i], y[i]), xytext=(-6 if right else 5, 6),
+            ax.annotate(f"{dates[i].strftime(p['date_fmt'])} (D = {_fmt(p['cook'][i], 2)}){star}", (x[i], y[i]), xytext=(-6 if right else 5, 6 + (8 * rank if unit == "day" else 0)),
                         textcoords="offset points", fontsize=8, ha="right" if right else "left")
-        ax.plot([], [], " ", label="labels: 3 months with the largest Cook's distance (D)")
+        ax.plot([], [], " ", label=f"labels: 3 {unit}s with the largest Cook's distance (D)")
         ax.plot([], [], " ", label=f"* D > 4/n = {_fmt(threshold, 3)}")
         ax.margins(0)   # the lines span lim in both axes, so the data limits are lim
         ax.set_aspect("equal", adjustable="datalim")   # same scale on both axes (the limits may grow, the box does not shrink)
-        ax.set_xlabel(_lagged(q, k))
+        ax.set_xlabel(xlabel or _lagged(q, k))
         ax.set_ylabel("z(t)")
         ax.set_title(f"{scenario} (n = {p['n']})", fontsize=11)
         ax.axhline(0, color="k", lw=0.5)
@@ -1483,11 +1492,11 @@ def slope_scatter_figure(slopes, q, k, excluded_months, title=None, small_marker
         ax = axes[1, j]   # slope after leaving each month out
         ax.axhline(p["b_ols"], color=c_ols, lw=1.5, label=f"full OLS = {_fmt(p['b_ols'], 3, True)}")
         ax.axhline(p["b_rma"], color=c_rma, lw=1.5, ls="--", label=f"full RMA = {_fmt(p['b_rma'], 3, True)}")
-        ax.plot(dates, p["loo"][:, 0], "o", color=c_ols, ms=ms_loo, label="OLS without that month")
-        ax.plot(dates, p["loo"][:, 1], "D", color=c_rma, ms=ms_loo - 1 if small_markers else 5, label="RMA without that month")
-        ax.set_title("Slope when one month is left out", fontsize=11)
+        ax.plot(dates, p["loo"][:, 0], "o", color=c_ols, ms=ms_loo, label=f"OLS without that {unit}")
+        ax.plot(dates, p["loo"][:, 1], "D", color=c_rma, ms=ms_loo - 1 if small_markers else 5, label=f"RMA without that {unit}")
+        ax.set_title(f"Slope when one {unit} is left out", fontsize=11)
         ax.set_ylabel("slope (z per unit of SPI)")
-        if small_markers:
+        if year_ticks:
             ax.xaxis.set_major_locator(mdates.YearLocator(2))
             ax.xaxis.set_major_formatter(YEAR_FORMAT)
         else:
@@ -1499,7 +1508,7 @@ def slope_scatter_figure(slopes, q, k, excluded_months, title=None, small_marker
             ax.tick_params(labelleft=False)
             ax.set_ylabel("")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=7.5, ncol=3, framealpha=0.92)
-        ax.set_xlabel("month (t) left out")
+        ax.set_xlabel(f"{unit} (t) left out")
     fig.supxlabel("Slope = change of z per unit of SPI. 1:1 = proportional amplitudes; < 1 = the level damps the signal. "
                   "RMA treats both series symmetrically.", fontsize=9, color="0.3")
     if title:
@@ -1728,4 +1737,123 @@ def scatter_grid_figure(cells, r2, qs, ks, excluded_months, title):
     fig.suptitle(title, fontsize=16)
     fig.supxlabel(f"n = {n_typical[0]} (all) and {n_typical[1]} (no Jan–Mar) in every panel. OLS R² of z(t) on SPI-q(t−k), with intercept; "
                   "(+)/(−) = sign of the slope.\nOpen points = level months in Jan–Mar, filled points = other months. SPI clipped to ±3.", fontsize=11, color="0.3")
+    return fig
+
+
+# ---------------------------------------------------------------- daily SPI-15d vs daily z, lag 0 (step 10)
+def _fmt_p(p):
+    """p-value with 4 decimals, "< 0.0001" below that."""
+    return "< 0.0001" if p < 1e-4 else f"= {p:.4f}"
+
+
+def _daily_pairs(spi, z):
+    """Days where both the daily SPI and z exist: DataFrame x (SPI), z."""
+    return pd.concat([spi.rename("x"), z.rename("z")], axis=1).dropna()
+
+
+def _daily_markers(ax, d, months, color, ms, label_in, label_out):
+    """z of the days as a line with squares: filled inside months (the days of the scenario Jan–Mar only), open outside."""
+    inside = np.isin(d.index.month, months)
+    ax.plot(d.index, d["z"].values, "-", color=color, lw=1.0)
+    ax.plot(d.index[inside], d["z"].values[inside], "s", color=color, ms=ms, label=label_in)
+    ax.plot(d.index[~inside], d["z"].values[~inside], "s", mfc="white", mec=color, mew=0.7, ms=ms + 0.8, ls="none", label=label_out)
+
+
+def _daily_title(res):
+    """r, rho, n and Gao p of each daily scenario, one line."""
+    return ";  ".join(f"ρ = {_fmt(c['spearman'], 3, True)}, n = {c['n']} ({c['scenario']})" for c in res)
+
+
+def series_correlation_daily_figure(spi, z, res, months):
+    """Top: daily z(t) and SPI-15d(t) of the observed level (lag 0); days of Jan–Mar filled, the others open. Bottom: Spearman ρ
+    and Pearson r at lag 0 in the two scenarios against the one-sided 5% critical r of a single cell (Gao ν)."""
+    d = _daily_pairs(spi, z)
+    fig = Figure(figsize=(12, 9.6), layout="constrained")
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.1, 1.0])
+    ax = fig.add_subplot(gs[0])
+    ax.plot(d.index, d["x"].values, "-", color=SPI_COLOR, lw=1.5, label="SPI-15d(t)")
+    _daily_markers(ax, d, months, Z_COLOR, 2.0, "daily z(t) in Jan–Mar", "daily z(t) outside Jan–Mar")
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_ylabel("Standardized value (–)")
+    ax.set_title("daily z(t) and SPI-15d(t), lag 0: " + _daily_title(res), fontsize=11)
+    lo, hi = ax.get_ylim()
+    ax.set_ylim(lo, hi + 0.28 * (hi - lo))
+    ax.legend(loc="upper center", fontsize=8.5, ncol=3)
+    ax.grid(alpha=0.3)
+    ax.set_xlim(d.index.min() - pd.Timedelta(days=15), d.index.max() + pd.Timedelta(days=15))
+    ax.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
+    ax.xaxis.set_major_formatter(DATE_FORMAT)
+    ax = fig.add_subplot(gs[1])
+    w = 0.3
+    for i, c in enumerate(res):
+        for off, key, color, label in ((-w / 2, "spearman", "#4c72b0", "Spearman ρ"), (w / 2, "pearson", "#dd8452", "Pearson r")):
+            ax.bar(i + off, c[key], width=w, color=color, label=label if i == 0 else None)
+            ax.text(i + off, c[key] + 0.01, _fmt(c[key], 3, True), ha="center", va="bottom", fontsize=9)
+        crit = r_critical(c["nu"])
+        ax.plot([i - 0.4, i + 0.4], [crit, crit], color="0.15", ls=":", lw=1.8, label="critical r, single cell Gao" if i == 0 else None)
+        ax.text(i + 0.4, crit, f" {_fmt(crit, 3)}", va="bottom", ha="right", fontsize=8.5)
+        ax.text(i, -0.02, f"n = {c['n']}, Gao ν = {_fmt(c['nu'], 1)}\none-sided p: ρ {_fmt_p(c['p_gao_spearman'])}, r {_fmt_p(c['p_gao_pearson'])}",
+                ha="center", va="top", fontsize=8.5)
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xticks(range(len(res)), [c["scenario"] for c in res], fontsize=11)
+    ax.tick_params(axis="x", pad=34)
+    ax.set_ylim(min(0.0, min(c["pearson"] for c in res) - 0.05), max(max(c["spearman"], c["pearson"]) for c in res) + 0.12)
+    ax.set_ylabel("correlation, SPI-15d(t) vs z(t)")
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(loc="upper left", fontsize=8.5, framealpha=0.9)
+    fig.supxlabel("Lag 0, daily values. Dotted line: one-sided 5% threshold of a single cell, Student t with the Gao ν (also drawn for ρ). "
+                  "ACF for the Gao ν: whole complete daily series.", fontsize=8, color="0.3")
+    return fig
+
+
+def series_daily_figure(spi, z, res, months):
+    """Daily modeled z(t) with the daily SPI-15d(t) (lag 0): days of Jan–Mar with filled squares, the others open."""
+    d = _daily_pairs(spi, z)
+    fig = Figure(figsize=(30, 6), layout="constrained")
+    ax = fig.subplots()
+    ax.plot(d.index, d["x"].values, "-", color=SPI_COLOR, lw=0.7, label="SPI-15d(t)")
+    inside = np.isin(d.index.month, months)
+    ax.plot(d.index, d["z"].values, "-", color=Z_COLOR, lw=0.6)
+    ax.plot(d.index[inside], d["z"].values[inside], "s", color=Z_COLOR, ms=1.8, label="modeled z(t) in Jan–Mar")
+    ax.plot(d.index[~inside], d["z"].values[~inside], "s", mfc="white", mec=Z_COLOR, mew=0.4, ms=2.2, ls="none",
+            label="modeled z(t) outside Jan–Mar")
+    ax.axhline(0, color="k", lw=0.7)
+    ax.set_ylabel("Standardized value (–)")
+    ax.grid(axis="y", alpha=0.3)
+    lo, hi = ax.get_ylim()
+    ax.set_ylim(lo, hi + 0.15 * (hi - lo))
+    ax.legend(loc="upper center", fontsize=9, ncol=3)
+    _year_grid([ax], pd.Timestamp(d.index.min().year, 1, 1), pd.Timestamp(d.index.max().year, 12, 31))
+    ax.set_title("daily modeled z(t) and SPI-15d(t), lag 0: " + _daily_title(res), fontsize=12)
+    fig.supxlabel(" | ".join(f"{c['scenario']}: ρ = {_fmt(c['spearman'], 3, True)}, r = {_fmt(c['pearson'], 3, True)}, n = {c['n']}, "
+                             f"one-sided p (Gao): ρ {_fmt_p(c['p_gao_spearman'])}, r {_fmt_p(c['p_gao_pearson'])}" for c in res),
+                  fontsize=10, color="0.2", bbox=dict(boxstyle="round", fc="white", ec="0.7"))
+    return fig
+
+
+def daily_lag0_correlation_figure(results):
+    """Spearman ρ (bars) and Pearson r (dots) at lag 0 between the daily SPI-15d and the daily z, by level and scenario
+    (results: level -> daily_lag0_correlations list); the dotted segments are the one-sided 5% critical r (Gao ν)."""
+    fig = Figure(figsize=(9, 5.5), layout="constrained")
+    ax = fig.subplots()
+    w, colors = 0.38, {"observed": "#4c72b0", "modeled": "#dd8452"}
+    for i, scenario in enumerate(SCENARIOS_DAILY):
+        for j, (level, res) in enumerate(results.items()):
+            c, x = res[i], i + (j - 0.5) * w
+            ax.bar(x, c["spearman"], width=w, color=colors[level], label=f"{level}, Spearman ρ" if i == 0 else None)
+            ax.plot(x, c["pearson"], "D", color="k", ms=6, label="Pearson r" if i == 0 and j == 0 else None)
+            crit = r_critical(c["nu"])
+            ax.plot([x - w / 2, x + w / 2], [crit, crit], color="0.15", ls=":", lw=1.8,
+                    label="critical r, single cell Gao" if i == 0 and j == 0 else None)
+            ax.text(x, max(c["spearman"], c["pearson"]) + 0.015, f"{_fmt(c['spearman'], 3, True)}\nn = {c['n']}\np {_fmt_p(c['p_gao_spearman'])}",
+                    ha="center", va="bottom", fontsize=8.5)
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xticks(range(len(SCENARIOS_DAILY)), SCENARIOS_DAILY, fontsize=11)
+    top = max(c["spearman"] for res in results.values() for c in res)
+    ax.set_ylim(min(0.0, min(c["pearson"] for res in results.values() for c in res) - 0.05), top + 0.2)
+    ax.set_ylabel("correlation, SPI-15d(t) vs daily z(t)")
+    ax.set_title("Lag-0 correlation of the daily SPI-15d with the daily z, by level and scenario", fontsize=11)
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(loc="upper left", fontsize=8.5, framealpha=0.9)
+    fig.supxlabel("p: one-sided (H1: ρ > 0) with the Gao ν, ACF of the whole complete daily series, M = n // 4.", fontsize=8, color="0.3")
     return fig

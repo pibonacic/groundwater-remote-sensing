@@ -185,11 +185,17 @@ def accumulate_daily(precip, windows):
 # ---------------------------------------------------------------- labels shared by the rain tables and figures
 SCENARIOS = ("all months", "without Jan–Mar")   # the month of the level z (t) is dropped in the second one
 GENERATORS = ("AR(1)", "FFT phase")             # surrogate series generators
+SCENARIOS_DAILY = ("all months", "Jan–Mar only")   # scenarios of the daily SPI-15d: every day, or only the days of Jan–Mar
 
 
 def scenario_masks(dates, excluded_months):
     """Boolean mask of the months kept by each scenario (SCENARIOS -> array over dates)."""
     return {SCENARIOS[0]: np.ones(len(dates), bool), SCENARIOS[1]: ~np.isin(dates.month, excluded_months)}
+
+
+def daily_scenario_masks(dates, months):
+    """Boolean mask of the days kept by each daily scenario (SCENARIOS_DAILY -> array over dates): all, or only these months."""
+    return {SCENARIOS_DAILY[0]: np.ones(len(dates), bool), SCENARIOS_DAILY[1]: np.isin(dates.month, months)}
 
 
 # ---------------------------------------------------------------- C1. SPI of the monthly rain
@@ -201,12 +207,30 @@ def monthly_rain(daily):
     return monthly.reindex(pd.date_range(count.index.min(), count.index.max(), freq="ME")).rename("rain_mm")
 
 
-def spi_month(monthly, q, ref_years=(2002, 2025), zero_mm=0.1, clip=3.0, min_nonzero=10):
-    """SPI-q of a monthly rain series, one gamma per calendar month (maximum likelihood, location 0) fitted on the
-    non-zero values (> zero_mm) of the reference years, plus the mass at zero (Stagge et al. 2015): with n reference
+def _gamma_spi(values, x, zero_mm, clip, min_nonzero):
+    """Gamma fit and SPI of the accumulations x from the reference values (shared by spi_month and spi_doy): maximum
+    likelihood with location 0 on the non-zero values (> zero_mm) plus the mass at zero of Stagge et al. (2015): with n
     values, n0 zeros and G the gamma cdf, p0 = n0 / (n + 1), H = (n0 + 1) / (2 (n + 1)) for a zero accumulation and
-    H = p0 + (1 - p0) G(x) otherwise; SPI = normal quantile of H, clipped to +-clip. A month with fewer than
-    min_nonzero non-zero values has no fit and no SPI. Returns (SPI Series, list of parameter rows)."""
+    H = p0 + (1 - p0) G(x) otherwise; SPI = normal quantile of H, clipped to +-clip. With fewer than min_nonzero non-zero
+    values there is no fit and no SPI. Returns (dict of n_ref, n_zero, alpha, beta, ks_p, spi_zero and method, SPI array)."""
+    n, n0 = len(values), int((values <= zero_mm).sum())
+    nonzero = values[values > zero_mm]
+    row = {"n_ref": n, "n_zero": n0, "alpha": np.nan, "beta": np.nan, "ks_p": np.nan, "spi_zero": np.nan, "method": "no fit"}
+    if len(nonzero) < min_nonzero:
+        return row, np.full(len(x), np.nan)
+    a, _, b = gamma_dist.fit(nonzero, floc=0)
+    row.update(alpha=float(a), beta=float(b), method="gamma", ks_p=float(kstest(nonzero, gamma_dist(a, 0, b).cdf).pvalue))
+    p0, h0 = n0 / (n + 1), (n0 + 1) / (2 * (n + 1))
+    if n0 > 0:
+        row["spi_zero"] = float(np.clip(norm.ppf(h0), -clip, clip))
+    g = gamma_dist.cdf(x, a, 0, b)
+    h = np.where(x > zero_mm, p0 + (1 - p0) * g, h0)   # with n0 = 0, p0 = 0 and H = G(x) for x > zero_mm
+    return row, np.clip(norm.ppf(h), -clip, clip)
+
+
+def spi_month(monthly, q, ref_years=(2002, 2025), zero_mm=0.1, clip=3.0, min_nonzero=10):
+    """SPI-q of a monthly rain series, one gamma per calendar month fitted on the reference years (_gamma_spi). A month
+    with fewer than min_nonzero non-zero values has no fit and no SPI. Returns (SPI Series, list of parameter rows)."""
     acc = monthly.rolling(q, min_periods=q).sum()   # accumulation over the q trailing months
     spi = pd.Series(np.nan, index=monthly.index, name=f"SPI_{q}")
     y0, y1 = ref_years
@@ -214,24 +238,10 @@ def spi_month(monthly, q, ref_years=(2002, 2025), zero_mm=0.1, clip=3.0, min_non
     for m in range(1, 13):
         in_month = acc.index.month == m
         in_ref = in_month & (acc.index.year >= y0) & (acc.index.year <= y1) & acc.notna().to_numpy()
-        values = acc[in_ref].to_numpy()
-        n, n0 = len(values), int((values <= zero_mm).sum())
-        nonzero = values[values > zero_mm]
-        row = {"q": q, "month": m, "n_ref": n, "n_zero": n0, "alpha": np.nan, "beta": np.nan, "ks_p": np.nan,
-               "spi_zero": np.nan, "method": "no fit"}
-        if len(nonzero) < min_nonzero:
-            rows.append(row)
-            continue
-        a, _, b = gamma_dist.fit(nonzero, floc=0)
-        row.update(alpha=float(a), beta=float(b), method="gamma", ks_p=float(kstest(nonzero, gamma_dist(a, 0, b).cdf).pvalue))
-        p0, h0 = n0 / (n + 1), (n0 + 1) / (2 * (n + 1))
-        if n0 > 0:
-            row["spi_zero"] = float(np.clip(norm.ppf(h0), -clip, clip))
         x = acc[in_month & acc.notna().to_numpy()]
-        g = gamma_dist.cdf(x.to_numpy(), a, 0, b)
-        h = g if n0 == 0 else np.where(x.to_numpy() > zero_mm, p0 + (1 - p0) * g, h0)
-        spi[x.index] = np.clip(norm.ppf(h), -clip, clip)
-        rows.append(row)
+        row, spi_x = _gamma_spi(acc[in_ref].to_numpy(), x.to_numpy(), zero_mm, clip, min_nonzero)
+        spi[x.index] = spi_x
+        rows.append({"q": q, "month": m} | row)
     return spi, rows
 
 
@@ -242,6 +252,47 @@ def spi_table(monthly, qs, ref_years=(2002, 2025), zero_mm=0.1, clip=3.0, min_no
         columns[f"SPI_{q}"], q_rows = spi_month(monthly, q, ref_years, zero_mm, clip, min_nonzero)
         rows += q_rows
     return pd.DataFrame(columns), pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- C1b. daily SPI-15d with a gamma per day of year
+def spi_doy(acc, ref_years=(2002, 2025), half_window=7, zero_mm=0.1, clip=3.0, min_nonzero=10):
+    """Daily SPI of a trailing accumulation acc (Series with a daily index, e.g. the 15-day rain), one gamma per day of year
+    d = 1..365 fitted (_gamma_spi) on the values of the reference years whose day of year lies within +-half_window days of d
+    (circular around the year end). 29 Feb counts as day 365 (the day of year is min(dayofyear, 365)). Returns (SPI Series,
+    DataFrame of the gamma parameters per day of year)."""
+    doy = np.minimum(acc.index.dayofyear.to_numpy(), 365)
+    valid = acc.notna().to_numpy()
+    in_ref = (acc.index.year >= ref_years[0]) & (acc.index.year <= ref_years[1]) & valid
+    spi = pd.Series(np.nan, index=acc.index, name="SPI_15d")
+    rows = []
+    for d in range(1, 366):
+        dist = np.abs(doy - d)
+        dist = np.minimum(dist, 365 - dist)   # circular distance in days
+        day = (doy == d) & valid
+        row, spi_x = _gamma_spi(acc[in_ref & (dist <= half_window)].to_numpy(), acc[day].to_numpy(), zero_mm, clip, min_nonzero)
+        spi[day] = spi_x
+        rows.append({"doy": d} | row)
+    return spi, pd.DataFrame(rows)
+
+
+def daily_lag0_correlations(spi, z, months):
+    """Lag-0 correlations of the daily SPI with the daily z in the scenarios SCENARIOS_DAILY (all days; the days of months):
+    n, Spearman rho, Pearson r and one-sided Gao p (H1: > 0) of both, with delta = [1 + 2 sum_{j=1..M} ((n - j) / n)
+    rho_xx(j) rho_yy(j)]^-1, M = n // 4, rho_xx / rho_yy the biased ACF of the whole complete daily SPI / z series,
+    nu = n delta - 2. Returns a list of dicts (one per scenario)."""
+    d = pd.concat([spi.rename("x"), z.rename("z")], axis=1).dropna()
+    acf_x, acf_y = spi.dropna().to_numpy(), z.dropna().to_numpy()
+    out = []
+    for scenario, keep in daily_scenario_masks(d.index, months).items():
+        e = d[keep]
+        n = len(e)
+        m = max(1, n // 4)
+        delta = gao_delta(n, biased_acf(acf_x, m), biased_acf(acf_y, m), m)
+        nu = n * delta - 2
+        rho, r = float(spearmanr(e["x"], e["z"]).statistic), float(np.corrcoef(e["x"], e["z"])[0, 1])
+        out.append({"scenario": scenario, "n": n, "spearman": rho, "pearson": r, "delta": delta, "nu": nu, "M": m,
+                    "p_gao_spearman": p_one_sided(rho, nu), "p_gao_pearson": p_one_sided(r, nu)})
+    return out
 
 
 # ---------------------------------------------------------------- C2. monthly z-score of the water table level
@@ -456,9 +507,10 @@ def _slopes_xy(x, y):
     return r, sx, sy, r * sy / sx, np.sign(r) * sy / sx
 
 
-def slope_amplitude(x, y, dates, nu):
+def slope_amplitude(x, y, dates, nu, date_fmt="%Y-%m"):
     """OLS and RMA (reduced major axis) slopes of y on x with 95% intervals (OLS: b +- t SE_b with the Gao nu; RMA:
-    Jolicoeur and Mosimann 1968), leave-one-out slopes and Cook's distance of the OLS fit. Returns a dict."""
+    Jolicoeur and Mosimann 1968), leave-one-out slopes and Cook's distance of the OLS fit; the dates are named with
+    date_fmt (months, or days with "%Y-%m-%d"). Returns a dict."""
     n = len(x)
     r, sx, sy, b_ols, b_rma = _slopes_xy(x, y)
     xm, ym = float(x.mean()), float(y.mean())
@@ -479,12 +531,13 @@ def slope_amplitude(x, y, dates, nu):
             "ci_ols": (b_ols - t_q * se_b, b_ols + t_q * se_b),
             "ci_ols_n2": (b_ols - t_q_n2 * se_b_n2, b_ols + t_q_n2 * se_b_n2),
             "b_rma": b_rma, "a_rma": a_rma, "ci_rma": ci_rma, "loo": loo, "cook": cook,
-            "imax": imax, "month_max": dates[imax].strftime("%Y-%m"), "dmax": float(loo[imax, 0] - b_ols),
+            "imax": imax, "month_max": dates[imax].strftime(date_fmt), "date_fmt": date_fmt, "dmax": float(loo[imax, 0] - b_ols),
             "x": x, "y": y, "dates": dates}
 
 
-def slope_rows(slopes):
-    """Rows of the slope table and of the leave-one-out table (slopes: scenario -> slope_amplitude dict)."""
+def slope_rows(slopes, unit="month"):
+    """Rows of the slope table and of the leave-one-out table (slopes: scenario -> slope_amplitude dict); unit ("month" or
+    "day") names the columns of the most influential and of the excluded date."""
     rows, rows_loo = [], []
     for scenario, p in slopes.items():
         rows.append({"scenario": scenario, "n": p["n"], "r": p["r"], "gao_nu": p["nu"],
@@ -494,9 +547,9 @@ def slope_rows(slopes):
                      "slope_rma_ci_high": p["ci_rma"][1], "intercept_rma": p["a_rma"], "s_x": p["sx"], "s_y": p["sy"],
                      "loo_ols_min": p["loo"][:, 0].min(), "loo_ols_max": p["loo"][:, 0].max(),
                      "loo_rma_min": p["loo"][:, 1].min(), "loo_rma_max": p["loo"][:, 1].max(),
-                     "most_influential_month": p["month_max"], "ols_change_most_influential": p["dmax"]})
+                     f"most_influential_{unit}": p["month_max"], "ols_change_most_influential": p["dmax"]})
         for i in range(p["n"]):
-            rows_loo.append({"scenario": scenario, "excluded_month": p["dates"][i].strftime("%Y-%m"), "x": p["x"][i],
+            rows_loo.append({"scenario": scenario, f"excluded_{unit}": p["dates"][i].strftime(p["date_fmt"]), "x": p["x"][i],
                              "y": p["y"][i], "slope_ols_loo": p["loo"][i, 0], "slope_rma_loo": p["loo"][i, 1],
                              "cook_d": p["cook"][i]})
     return pd.DataFrame(rows), pd.DataFrame(rows_loo)
@@ -573,3 +626,10 @@ def scatter_r2_rows(r2, qs, ks):
     return pd.DataFrame([{"q": q, "k": k, "scenario": scenario, "n": r2[(q, k, scenario)][0], "r2": r2[(q, k, scenario)][1],
                           "ols_slope": r2[(q, k, scenario)][2], "sign": slope_sign(r2[(q, k, scenario)][2])}
                          for q in qs for k in ks for scenario in SCENARIOS])
+
+
+def daily_lag0_rows(res):
+    """Table of daily_lag0_correlations (one row per scenario)."""
+    return pd.DataFrame([{"scenario": c["scenario"], "n": c["n"], "spearman_rho": c["spearman"], "pearson_r": c["pearson"],
+                          "gao_delta": c["delta"], "gao_nu": c["nu"], "gao_M": c["M"], "p_gao_spearman": c["p_gao_spearman"],
+                          "p_gao_pearson": c["p_gao_pearson"]} for c in res])
