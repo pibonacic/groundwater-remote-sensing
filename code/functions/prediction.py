@@ -3,12 +3,14 @@
 Two sources of uncertainty, combined by simulation:
 - model: an ensemble of the pipeline refit on block-bootstrap resamples of the training days (blocks of consecutive
   days keep the autocorrelation), so its spread says how much the fit depends on which days happened to be observed;
-- prediction error: out-of-fold hv_blocks residuals (pred - obs) of the same season as the predicted day, drawn and
-  subtracted from each member (obs = pred - residual).
-Quantiles over the members give the median and the central intervals. The out-of-fold residuals already carry part
-of the model spread, so the intervals lean conservative; their coverage is checked on a holdout (coverage_table).
-The daily intervals are marginal: annual aggregates use the spread of the members only (annual_summary), because
-residuals drawn day by day would ignore their autocorrelation.
+- prediction error: out-of-fold hv_blocks residuals (pred - obs), each split into the bias of its validation block (the
+  mean residual of the block) and the daily deviation from it. The model does not follow slow changes of the level, so
+  its errors last for months: the bias is drawn from all the blocks and kept for a whole calendar year, and the
+  deviation is drawn every day from the residuals of the same season.
+Each member is simulated n_draws times: simulated depth = member - bias of the year - deviation of the day.
+Quantiles over the members x n_draws simulations of a day give the median and the central prediction intervals; their
+coverage is checked on a holdout (coverage_table). The intervals assume errors like those of the observed period, and
+there are only as many biases to draw from as hv_blocks folds.
 """
 import numpy as np
 import pandas as pd
@@ -43,9 +45,16 @@ def bootstrap_ensemble(pipeline, X, y, X_new, n, block_days, seed, n_jobs=-1):
 
 
 def oof_residuals(pipeline, X, y, splits):
-    """Out-of-fold residuals (pred - obs) of the pipeline on the hv_blocks folds, with the season of each day."""
+    """Out-of-fold residuals (pred - obs) of the pipeline on the hv_blocks folds, with the season and the fold (block)
+    of each day, the bias (mean residual of the block) and the deviation (residual - bias)."""
     _, oof = compare({"climatology": SeasonalClimatology(), "model": pipeline}, X, y, splits, "climatology")
-    return pd.DataFrame({"residual": oof["model"] - oof["observed"], "season": season_of(y.index)})
+    table = pd.DataFrame({"residual": oof["model"] - oof["observed"], "season": season_of(y.index)})
+    for k, (_, test) in enumerate(splits, start=1):
+        table.loc[y.index[test], "block"] = k
+    table["block"] = table["block"].astype(int)
+    table["bias"] = table.groupby("block")["residual"].transform("mean")
+    table["deviation"] = table["residual"] - table["bias"]
+    return table
 
 
 def _level_names(level):
@@ -53,49 +62,71 @@ def _level_names(level):
     return f"lo{pct}", f"hi{pct}"
 
 
-def draw_residuals(members, residuals, seed):
-    """One out-of-fold residual per day and member (same shape as members), drawn with replacement from the
-    residuals of the season of the day (all residuals if the season has none). residuals is the table of
-    oof_residuals."""
+def _simulate_year(members, season, biases, pools, n_draws, seed, limits, probs, mean_probs):
+    """Simulations of the days of one year (members: days x members array). See simulate."""
     rng = np.random.default_rng(seed)
-    draws = np.zeros(members.shape)
+    n_days, n_members = members.shape
+    bias = rng.choice(biases, size=(n_members, n_draws))   # one bias per simulation, the same all year
+    total = np.zeros((n_members, n_draws))
+    quantiles, errors, example = np.empty((n_days, len(probs))), np.empty((n_days, 3)), np.empty((n_days, n_members))
+    for d in range(n_days):
+        error = bias + rng.choice(pools[season[d]], size=(n_members, n_draws))
+        sim = np.clip(members[d][:, None] - error, *limits)
+        total += sim
+        quantiles[d] = np.quantile(sim, probs)
+        errors[d] = error.min(), np.median(error), error.max()
+        example[d] = sim[:, 0]
+    return quantiles, errors, example, np.quantile(total / n_days, mean_probs)
+
+
+def simulate(members, residuals, n_draws, seed, limits, levels, mean_level, n_jobs=-1):
+    """Simulated depth = member - bias of the year - deviation of the day, n_draws times per member, clipped to limits.
+
+    residuals is the table of oof_residuals: the bias is drawn from the biases of all the blocks (each block with the
+    same probability) once per simulation and calendar year; the deviation is drawn every day from the days of the
+    same season (from all the days if the season has none). The simulations are summarized day by day and never kept
+    (days x members x n_draws values); each year has its own random stream (seed, year). Returns
+    - quantiles: median and central intervals (lo{pct} / hi{pct} for each level) of each day over all the simulations;
+    - errors: min, median and max of the errors (bias + deviation) drawn for each day;
+    - example: the first simulation of each member (same shape as members);
+    - mean_interval: central interval (lo, hi) of level mean_level of the mean depth of each year.
+    """
+    biases = residuals.groupby("block")["bias"].first().to_numpy()
     season = season_of(members.index).to_numpy()
-    for s in pd.unique(season):
-        rows = season == s
-        pool = residuals.loc[residuals["season"] == s, "residual"].to_numpy()
-        pool = pool if len(pool) else residuals["residual"].to_numpy()
-        draws[rows] = rng.choice(pool, size=(rows.sum(), members.shape[1]))
-    return pd.DataFrame(draws, index=members.index, columns=members.columns)
-
-
-def simulate(members, draws, limits):
-    """Simulated depth of each day and member: the member minus its drawn residual (obs = pred - residual),
-    clipped to limits."""
-    return (members - draws).clip(*limits)
-
-
-def predictive_quantiles(sim, levels):
-    """Median and central intervals (lo{pct} / hi{pct} for each level) of each day over the simulated members."""
-    values = sim.to_numpy()
-    table = {"median": np.median(values, axis=1)}
+    pools = {s: residuals.loc[residuals["season"] == s, "deviation"].to_numpy() for s in pd.unique(season)}
+    pools = {s: pool if len(pool) else residuals["deviation"].to_numpy() for s, pool in pools.items()}
+    names, probs = ["median"], [0.5]
     for level in levels:
-        lo, hi = _level_names(level)
-        table[lo] = np.quantile(values, (1 - level) / 2, axis=1)
-        table[hi] = np.quantile(values, 1 - (1 - level) / 2, axis=1)
-    return pd.DataFrame(table, index=sim.index)
+        names += _level_names(level)
+        probs += [(1 - level) / 2, 1 - (1 - level) / 2]
+    mean_probs = [(1 - mean_level) / 2, 1 - (1 - mean_level) / 2]
+    year = members.index.year.to_numpy()
+    years = np.unique(year)
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_simulate_year)(members.to_numpy()[year == a], season[year == a], biases, pools, n_draws, [seed, int(a)],
+                                limits, probs, mean_probs) for a in years)
+    order = np.concatenate([np.flatnonzero(year == a) for a in years])
+
+    def join(k, columns):
+        return pd.DataFrame(np.concatenate([r[k] for r in results]), index=members.index[order],
+                            columns=columns).reindex(members.index)
+
+    return (join(0, names), join(1, ["min", "median", "max"]), join(2, members.columns),
+            pd.DataFrame([r[3] for r in results], index=pd.Index(years, name="year"), columns=["lo", "hi"]))
 
 
 def residual_ranges(residuals):
-    """Min, median and max of the out-of-fold residuals of each season (the pools draw_residuals draws from)."""
+    """Min, median and max of the out-of-fold residuals of each season."""
     return residuals.groupby("season", observed=True)["residual"].agg(["count", "min", "median", "max"]).rename(
         columns={"count": "n"})
 
 
-def daily_ranges(members, draws):
-    """For each day, the min, median and max over the members of their prediction and of their drawn residual."""
+def daily_ranges(members, errors):
+    """For each day, the min, median and max over the members of their prediction and over the simulations of the
+    drawn error (errors of simulate)."""
     stats = {"min": "min", "median": "median", "max": "max"}
-    return pd.DataFrame({**{f"member_{k}": getattr(members, f)(axis=1) for k, f in stats.items()},
-                         **{f"residual_{k}": getattr(draws, f)(axis=1) for k, f in stats.items()}})
+    return pd.DataFrame({f"member_{k}": getattr(members, f)(axis=1) for k, f in stats.items()}).join(
+        errors.add_prefix("residual_"))
 
 
 def outside_training_range(X_train, X_new, columns):
@@ -124,20 +155,26 @@ def coverage_table(y, quantiles, levels, strata):
     return pd.DataFrame(rows)
 
 
-def annual_summary(pred, members, n_outside, threshold, level):
+def annual_summary(pred, members, residuals, mean_interval, n_outside, threshold, level, limits):
     """One row per year of the point prediction pred: days predicted, mean / min / max depth, date of the
-    shallowest level, days shallower than threshold (days_shallower: depth < threshold) and share of days that extrapolate. Each
-    statistic has an interval over the members of the ensemble (model uncertainty only, see the module docstring)."""
-    low, high = (1 - level) / 2, 1 - (1 - level) / 2
-    stats = {"mean": lambda d: d.mean(), "min": lambda d: d.min(), "max": lambda d: d.max(),
-             "days_shallower": lambda d: (d < threshold).sum()}
+    shallowest level, days shallower than threshold (days_shallower: depth < threshold) and share of days that extrapolate.
+
+    The interval of the mean comes from the simulations (mean_interval of simulate). Those of min, max and
+    days_shallower use every member - bias of a block, without the daily deviations: drawn independently day by day,
+    they would exaggerate the extremes of the year."""
+    probs = [(1 - level) / 2, 1 - (1 - level) / 2]
+    biases = residuals.groupby("block")["bias"].first().to_numpy()
+    stats = {"min": lambda d: d.min(axis=0), "max": lambda d: d.max(axis=0),
+             "days_shallower": lambda d: (d < threshold).sum(axis=0)}
     rows = []
     for year, days in pred.groupby(pred.index.year).groups.items():
-        p, m = pred[days], members.loc[days]
+        p = pred[days]
+        shifted = np.clip(members.loc[days].to_numpy()[:, :, None] - biases, *limits)   # days x members x blocks
         row = {"year": year, "n_days": len(p), "date_shallowest": p.idxmin().date(),
-               "pct_extrapolates": 100 * (n_outside[days] > 0).mean()}
+               "pct_extrapolates": 100 * (n_outside[days] > 0).mean(), "mean": p.mean(),
+               "mean_lo": mean_interval.loc[year, "lo"], "mean_hi": mean_interval.loc[year, "hi"]}
         for name, f in stats.items():
-            boot = f(m)
-            row |= {name: f(p), f"{name}_lo": np.quantile(boot, low), f"{name}_hi": np.quantile(boot, high)}
+            lo, hi = np.quantile(f(shifted), probs)
+            row |= {name: f(p.to_numpy()), f"{name}_lo": lo, f"{name}_hi": hi}
         rows.append(row)
     return pd.DataFrame(rows).set_index("year")

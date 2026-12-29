@@ -64,8 +64,10 @@ BOOTSTRAP_LEVEL = 0.95      # confidence level of the intervals
 
 # Predictions of 08 (whole satellite series): the final model is refit on development + holdout; its uncertainty
 # combines an ensemble refit on block-bootstrap resamples of the training days (blocks of BOOTSTRAP_BLOCK_DAYS) with
-# out-of-fold hv_blocks residuals of the same season (see functions/prediction.py).
-N_ENSEMBLE = 200            # members of the block-bootstrap ensemble
+# out-of-fold hv_blocks residuals, split into a bias that lasts the whole year and a daily deviation of the same season
+# (see functions/prediction.py). 2026-12-22: persistent bias, 200 -> 500 members, 1 -> 500 draws per member (user).
+N_ENSEMBLE = 500            # members of the block-bootstrap ensemble
+N_ERROR_DRAWS = 5         # simulated errors per member (N_ENSEMBLE x N_ERROR_DRAWS simulations per day)
 PREDICTION_LEVELS = (0.8, 0.95)   # central prediction intervals
 
 REDUNDANCY_THRESHOLD = 0.9  # |Spearman| above which two bands/indices count as redundant (exploration only)

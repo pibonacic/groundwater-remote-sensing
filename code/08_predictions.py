@@ -12,9 +12,8 @@ from functions.features import feature_table, load_development
 from functions.models import CLIP_PREFIX, MODEL_SPECS, build_pipeline
 from functions.plots import (annual_cycle_plot, coverage_plot, member_examples_plot, prediction_series_plot,
                              year_doy_heatmap)
-from functions.prediction import (annual_summary, bootstrap_ensemble, coverage_table, daily_ranges, draw_residuals,
-                                  oof_residuals, outside_training_range, predictive_quantiles, residual_ranges,
-                                  simulate)
+from functions.prediction import (annual_summary, bootstrap_ensemble, coverage_table, daily_ranges,
+                                  oof_residuals, outside_training_range, residual_ranges, simulate)
 from functions.evaluation import hv_block_splits
 
 SITE = "sdh1"
@@ -51,31 +50,31 @@ pipeline = build_pipeline(model_name, cfg, columns, limits=limits, seed=cfg.SEED
 
 def predict_with_intervals(X_train, y_train, X_new):
     """Point prediction of the model refit on (X_train, y_train), the members of the block-bootstrap ensemble, the
-    out-of-fold hv_blocks residuals, the residual drawn for each day and member, the simulated members (member -
-    residual) and the predictive quantiles on X_new."""
+    out-of-fold hv_blocks residuals and the results of simulate (predictive quantiles, ranges of the drawn errors, one
+    simulation per member and interval of the annual means) on X_new."""
     pred = pd.Series(pipeline.fit(X_train, y_train).predict(X_new), index=X_new.index, name="pred")
     members = bootstrap_ensemble(pipeline, X_train, y_train, X_new, cfg.N_ENSEMBLE, cfg.BOOTSTRAP_BLOCK_DAYS, cfg.SEED)
     members.columns = [f"member_{b}" for b in range(members.shape[1])]
     residuals = oof_residuals(pipeline, X_train, y_train, hv_block_splits(X_train.index, site["hv_v"], site["hv_h"]))
-    draws = draw_residuals(members, residuals, cfg.SEED)
-    sim = simulate(members, draws, limits)
-    return pred, members, residuals, draws, sim, predictive_quantiles(sim, levels)
+    return pred, members, residuals, *simulate(members, residuals, cfg.N_ERROR_DRAWS, cfg.SEED, limits, levels,
+                                               cfg.BOOTSTRAP_LEVEL)
 
 
 # 4. Validation of the intervals: the same procedure trained on the development period only, scored on the holdout
 #    (coverage, width and interval score; overall and by whether the inputs fall outside the training range).
-val_pred, _, _, _, _, val_q = predict_with_intervals(X_dev, y_dev, X_hold)
+val_pred, _, _, val_q, _, _, _ = predict_with_intervals(X_dev, y_dev, X_hold)
 val_outside = outside_training_range(X_dev, X_hold, columns)
 coverage = coverage_table(y_hold, val_q, levels, {"all": y_hold.notna(), "extrapolates": val_outside > 0,
                                                   "inside": val_outside == 0})
 
 # 5. Final predictions: refit on every observed day and predict the whole series.
-pred, members, residuals, draws, sim, quantiles = predict_with_intervals(X, y, X_all)
+pred, members, residuals, quantiles, errors, sim, mean_interval = predict_with_intervals(X, y, X_all)
 n_outside = outside_training_range(X, X_all, columns)
 table = pred.to_frame().join(quantiles).join(n_outside)
 table["extrapolates"] = table["n_outside"] > 0
 table.insert(0, "observed", y.reindex(table.index))
-annual = annual_summary(pred, members, n_outside, cfg.REGIME_THRESHOLD_CM, cfg.BOOTSTRAP_LEVEL)
+annual = annual_summary(pred, members, residuals, mean_interval, n_outside, cfg.REGIME_THRESHOLD_CM, cfg.BOOTSTRAP_LEVEL,
+                        limits)
 
 # 6. Save the tables and the figures.
 save_table(table, out_dir / "predictions.csv")
@@ -84,9 +83,10 @@ save_table(coverage.set_index("stratum"), out_dir / "coverage.csv")
 save_table(residuals, out_dir / "oof_residuals.csv")
 save_table(residual_ranges(residuals), out_dir / "oof_residual_ranges_by_season.csv")
 save_table(members, out_dir / "ensemble_members.csv")
-save_table(daily_ranges(members, draws), out_dir / "ensemble_daily_ranges.csv")
+save_table(daily_ranges(members, errors), out_dir / "ensemble_daily_ranges.csv")
 save_table(pd.DataFrame([{"item": "model", "value": model_name}, {"item": "scheme", "value": cfg.PARTITION},
                          {"item": "columns", "value": columns}, {"item": "n_ensemble", "value": cfg.N_ENSEMBLE},
+                         {"item": "n_error_draws", "value": cfg.N_ERROR_DRAWS},
                          {"item": "block_days", "value": cfg.BOOTSTRAP_BLOCK_DAYS},
                          {"item": "training", "value": f"{y.index.min().date()} to {y.index.max().date()} ({len(y)} days)"}]
                         + [{"item": k.removeprefix(CLIP_PREFIX), "value": v} for k, v in params.items()]).set_index("item"),
@@ -103,7 +103,7 @@ prediction_series_plot(table, levels, f"{label}: predictions over the whole seri
     out_dir / "series.png", dpi=150)
 examples = np.random.default_rng(cfg.SEED).choice(members.columns, size=4, replace=False)
 member_examples_plot(members[examples], sim[examples], f"{label}: random members of the ensemble, before and after "
-                     "subtracting their drawn out-of-fold residual").savefig(out_dir / "member_examples.png", dpi=150)
+                     "subtracting a drawn error (bias of the year + daily deviation)").savefig(out_dir / "member_examples.png", dpi=150)
 coverage_plot(y_hold, val_pred, val_q, levels, coverage, f"{label}: interval check, trained on the development "
               "period and predicted on the holdout").savefig(out_dir / "coverage.png", dpi=150)
 

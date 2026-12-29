@@ -769,12 +769,12 @@ def coverage_plot(y, pred, quantiles, levels, coverage, title):
 
 
 def member_examples_plot(members, sim, title):
-    """One panel per column of members: the prediction of that ensemble member and the same member minus its drawn
-    out-of-fold residual (the simulated depth, sim)."""
+    """One panel per column of members: the prediction of that ensemble member and the same member minus a drawn
+    error (one simulated depth, sim)."""
     fig = Figure(figsize=(13, 2.4 * len(members.columns)), layout="constrained")
     axes = fig.subplots(len(members.columns), 1, sharex=True, sharey=True, squeeze=False)[:, 0]
     for ax, member in zip(axes, members):
-        ax.plot(sim[member], c="tab:orange", lw=0.5, alpha=0.8, label="member − r")
+        ax.plot(sim[member], c="tab:orange", lw=0.5, alpha=0.8, label="member − error")
         ax.plot(members[member], c="tab:blue", lw=0.8, label="member")
         ax.set_title(member, loc="left", fontsize=9)
         _depth_axis(ax, "depth (cm)")

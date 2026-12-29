@@ -24,12 +24,12 @@ from functions.validation import (GENERATORS, SCENARIOS, accumulate_daily, analy
                                   lag0_correlations, lagged_grid, load_precip, monthly_rain, scatter_pairs, scatter_r2,
                                   scatter_r2_rows, scenario_masks, slope_amplitude, slope_rows, spi_doy, spi_table)
 
-SITE = "sdh1"
+SITE = "sdh2"
 PRECIP_PATH = cfg.RAW_DIR / "precipitation" / "SDH_CHIRPS_2002-2026.csv"   # CHIRPS daily rain 2002-2026 (basin)
 ACCUMULATION_WINDOWS = {"15d": 15, "1m": 30, "2m": 60, "3m": 91, "6m": 183, "12m": 365}   # accumulated rain: label -> days
 ACCUMULATED_PLOT_START = "2011-01-01"   # first day of the accumulated rain vs modeled depth figure (the table keeps the whole period)
 OBSERVED_RAIN_START = "2023-01-01"      # first day of the rain vs observed depth figure
-OBSERVED_START = "2024-05-22"           # first day of the observed level used in the hypothesis test
+OBSERVED_START = cfg.SITES[SITE]["piezo_start"] or "2024-05-22"   # first day of the observed level used in the hypothesis test
 RAIN_LEVEL_WINDOWS = {"15d": 15, "90d": 90}   # rolling accumulations (count of days) of the rain vs level figures
 SPI_Q = [2, 3, 4]                       # SPI windows (months) of the hypothesis
 LAGS_K = [5, 6, 7]                      # lags (months): the level at t responds to the SPI of t - k
@@ -51,7 +51,8 @@ EXCLUDED_MONTHS = (1, 2, 3)             # months t of the level dropped in the s
 N_SURROGATES = 20000                    # surrogate series per generator
 SEED = 12345                            # AR(1) surrogates: SEED; random-phase surrogates: SEED + 1
 
-out_dir = cfg.out_dir(SITE, "10_validation_rain")
+run_dir = cfg.OUTPUTS_DIR / SITE / "raw_target_raw_inputs" / cfg.PARTITION   # iteration folder of the outputs of 08 and 10
+out_dir = run_dir / "10_validation_rain"
 tables_dir, figures_dir = out_dir / "tables", out_dir / "figures"
 for folder in (tables_dir / "observed", tables_dir / "modeled", figures_dir / "observed", figures_dir / "modeled"):
     folder.mkdir(parents=True, exist_ok=True)
@@ -69,11 +70,11 @@ def save_npz(path, prefix, results, field, cor):
              **{f"r_obs_{SCENARIO_KEY[s]}": c["r"] for s, c in zip(SCENARIOS, cor)}, seed=SEED, n_surrogates=N_SURROGATES)
 
 
-# 1. Observed depth of the site piezometer (whole record) and daily predictions of 08.
+# 1. Observed depth of the site piezometer (from piezo_start, if set: earlier records are wrong) and daily predictions of 08.
 site_cfg = cfg.SITES[SITE]
 observed_record = normalize_piezometer(load_piezometer(site_cfg["piezo_path"], site_cfg["piezo_column"]),
-                                       site_cfg["piezo_unit"], site_cfg["piezo_zero_cm"], site_cfg["piezo_sign"]).round(6)
-pred_full = load_table(cfg.out_dir(SITE, "08_predictions") / "predictions.csv")[["pred", "lo80", "hi80"]]
+                                       site_cfg["piezo_unit"], site_cfg["piezo_zero_cm"], site_cfg["piezo_sign"]).round(6).loc[site_cfg["piezo_start"]:]
+pred_full = load_table(run_dir / "08_predictions" / "predictions.csv")[["pred", "lo80", "hi80"]]
 
 # 2. Daily rainfall accumulated over the trailing windows of ACCUMULATION_WINDOWS (15, 30, 60, 91, 183 and 365 days;
 #    windows end on each day, only complete windows), shown with the daily modeled depth (the model
