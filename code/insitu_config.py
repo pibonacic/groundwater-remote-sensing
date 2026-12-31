@@ -22,7 +22,12 @@ campaigns = [
     ('2025-04-28', '2025-05-02'),
     ('2025-07-08', '2025-07-16'),
     ('2025-11-19', '2025-11-21'),
-    ('2026-01-24', '2026-01-27')
+    ('2026-01-24', '2026-01-27'),
+    ('2026-05-14', '2026-05-18'),
+    ('2026-07-27', '2026-07-31'),
+    ('2026-08-30', '2026-08-30'),
+    ('2026-09-28', '2026-10-02'),
+    ('2026-11-06', '2026-11-06'),
 ]
 
 # Sites metadata dictionary, keyed by site ID
@@ -86,11 +91,24 @@ piezometer_config = {
 }
 
 # Piezometer level offsets to correct sensor repositioning
-# Each record defines: (start_timestamp, end_timestamp_or_None, offset_value)
+# Each record defines: (start_timestamp, end_timestamp_or_None, offset_value). Overlapping windows are added
 piezometer_offsets = {
     '2188498': [
-        ('2026-05-15 17:40', None, 0.25)
+        ('2024-05-21 11:30', '2024-07-25 17:05', 0.031),
+        ('2025-04-30 17:30', '2025-05-01 10:20', -0.016),
+        ('2025-07-15 10:00', '2025-11-19 14:50', 0.035),
+        ('2026-05-15 17:40', '2026-09-30 17:00', 0.25)
+    ],
+    '2190061': [
+        ('2024-07-25 14:35', None, -0.049)
     ]
+}
+
+# Last day (included) of the installation period, keyed by piezometer ID
+# Records up to this day are discarded: sensor in the air or well still recovering its level
+piezometer_discard_until = {
+    '2188498': '2024-05-21',
+    '2190061': '2024-05-23'
 }
 
 
